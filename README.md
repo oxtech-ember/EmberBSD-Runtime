@@ -32,6 +32,10 @@ make the broader Runtime APIs stable or imply general QML compatibility.
 See [`qml/README.md`](qml/README.md) for its ABI, supported scene subset,
 build instructions and checks.
 
+The [`ivpu/`](ivpu/README.md) directory is an experimental library and command
+that run a compiled network on the Intel NPU through the EmberBSD `ivpu`
+driver. It was tested against a model of the NPU, not on hardware.
+
 ## Related EmberBSD projects
 
 [EmberBSD](https://github.com/oxtech-ember/EmberBSD#emberbsd-ecosystem) is the
