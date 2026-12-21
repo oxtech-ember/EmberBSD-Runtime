@@ -5,8 +5,10 @@
 [`ivpu` driver](https://github.com/oxtech-ember/EmberBSD/tree/main/sys/dev/pci/ivpu).
 It does not compile networks.
 
-**State.** Experimental. It runs against a model of the NPU only, which
-computes nothing. No result of a physical NPU exists yet.
+**State.** Experimental. On 2026-12-20 it ran two YOLO26n-seg networks
+(640x640 input) on a real NPU 3720 in an MSI Vector 17 HX: 40 jobs, outputs
+equal to the CPU reference, about 10 ms per inference after the first call.
+The tests in QEMU use a model of the NPU, which computes nothing.
 
 ## Layers
 
