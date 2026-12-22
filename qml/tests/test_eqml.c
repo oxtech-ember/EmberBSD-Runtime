@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "eqml.h"
+#include "eqml_font8x8.h"
 
 #define WIDTH 96
 #define HEIGHT 48
@@ -476,6 +477,88 @@ test_random_layers(void)
 	}
 }
 
+/* Report whether a cell of this size samples a set bit at one position. */
+static int
+glyph_pixel(char c, unsigned int width, unsigned int height, unsigned int x,
+    unsigned int y)
+{
+	const uint8_t *rows = eqml_font8x8[c - 0x20];
+	const unsigned int x0 = width < 8 ? x * 8 / width :
+	    (x * 2 + 1) * 8 / (width * 2);
+	const unsigned int x1 = width < 8 ? (x + 1) * 8 / width : x0 + 1;
+	const unsigned int y0 = height < 8 ? y * 8 / height :
+	    (y * 2 + 1) * 8 / (height * 2);
+	const unsigned int y1 = height < 8 ? (y + 1) * 8 / height : y0 + 1;
+	unsigned int i, j;
+
+	for (j = y0; j < y1; j++)
+		for (i = x0; i < x1; i++)
+			if ((rows[j] >> i & 1U) != 0)
+				return 1;
+	return 0;
+}
+
+/* Compare each pixel of scaled, clipped text with the font cells. */
+static void
+test_random_text(void)
+{
+	unsigned int round;
+
+	for (round = 0; round < 4000; round++) {
+		char string[9] = "";
+		struct eqml_item item = { .kind = EQML_TEXT };
+		struct eqml_text *text = &item.data.text;
+		const struct eqml_scene scene = { .width = WIDTH,
+		    .height = HEIGHT, .background = 0x1234, .items = &item,
+		    .item_count = 1 };
+		struct eqml_region region;
+		struct capture capture = { .fail_at = -1 };
+		uint16_t line[WIDTH];
+		unsigned int cell, i, length, x, y;
+
+		length = next_random(sizeof(string));
+		for (i = 0; i < length; i++)
+			string[i] = (char)(0x20 + next_random(95));
+		text->prefix = string;
+		text->binding = -1;
+		text->x = (int32_t)next_random(2 * WIDTH) - WIDTH;
+		text->y = (int32_t)next_random(2 * HEIGHT) - HEIGHT;
+		text->color = (uint16_t)next_random(65536);
+		text->pixel_size = (uint8_t)(7 + next_random(58));
+		if (next_random(2) != 0)
+			text->glyph_width = (uint8_t)(1 + next_random(64));
+		item.transparency = next_random(2) != 0 ? 0 :
+		    (uint8_t)next_random(256);
+		region.x = (uint16_t)next_random(WIDTH);
+		region.y = (uint16_t)next_random(HEIGHT);
+		region.width = (uint16_t)(1 + next_random(WIDTH - region.x));
+		region.height = (uint16_t)(1 + next_random(HEIGHT - region.y));
+		cell = text->glyph_width != 0 ? text->glyph_width :
+		    text->pixel_size;
+		assert(eqml_render_region(&scene, NULL, &region, line, WIDTH,
+		    capture_part, &capture) == 0);
+		for (y = region.y; y < region.y + region.height; y++) {
+			for (x = 0; x < region.width; x++) {
+				const int32_t px = (int32_t)(region.x + x) -
+				    text->x;
+				const int32_t py = (int32_t)y - text->y;
+				const unsigned int step = cell + (cell + 7) / 8;
+				uint16_t want = scene.background;
+
+				if (px >= 0 && py >= 0 && py < text->pixel_size &&
+				    (unsigned int)px / step < length &&
+				    (unsigned int)px % step < cell &&
+				    glyph_pixel(string[(unsigned int)px / step],
+				    cell, text->pixel_size,
+				    (unsigned int)px % step, (unsigned int)py))
+					want = blend_reference(want, text->color,
+					    item.transparency);
+				assert(capture.pixels[y * WIDTH + x] == want);
+			}
+		}
+	}
+}
+
 int
 main(void)
 {
@@ -487,6 +570,7 @@ main(void)
 	test_text_center_uses_parent_extent();
 	test_unknown_item_kind();
 	test_random_layers();
-	puts("eqml renderer: 8 tests passed");
+	test_random_text();
+	puts("eqml renderer: 9 tests passed");
 	return 0;
 }

@@ -243,7 +243,7 @@ make -C qml/tests test \
 The fixture checks changed pixels for values `21` and `-8`, `INT32_MIN`,
 failure propagation, all printable glyphs, ordered mixed Rectangle/Text
 painting, parent-relative text centering, rectangle clipping and zero-size
-rectangles. It also compares random layers of rectangles and images with a
+rectangles. It also compares random layers and random text with a
 simple reference painter. Compile the EmberBSD backend
 with the target compiler and the matching target sysroot, for example:
 

@@ -309,51 +309,55 @@ draw_text_row(const struct eqml_region *region, const struct eqml_text *text,
 	size_t character;
 	unsigned int pixel_size = text->pixel_size;
 	unsigned int cell = text->glyph_width ? text->glyph_width : pixel_size;
+	unsigned int source_y, source_y_end, y_index, x;
+	uint8_t columns[64];
 
 	if (local_y < 0 || local_y >= pixel_size || run->length == 0)
 		return;
 	spacing = (cell + 7) / 8;
 	advance = cell + spacing;
-	for (character = 0; character < run->length; character++) {
-		uint8_t glyph = run_character(run, character);
-		unsigned int x, source_y, source_y_end;
+	/* The glyph rows and columns that this row of pixels samples. */
+	if (pixel_size == 7) {
+		source_y = (unsigned int)local_y * 8 / 7;
+		source_y_end = ((unsigned int)local_y + 1) * 8 / 7;
+	} else {
+		source_y = ((unsigned int)local_y * 2 + 1) * 8 /
+		    (pixel_size * 2);
+		source_y_end = source_y + 1;
+	}
+	for (x = 0; x < cell; x++) {
+		if (cell < 8)
+			columns[x] = (uint8_t)((1U << (x + 1) * 8 / cell) -
+			    (1U << x * 8 / cell));
+		else
+			columns[x] = (uint8_t)(1U << (x * 2 + 1) * 8 /
+			    (cell * 2));
+	}
+	for (character = 0; character < run->length; character++,
+	    left += advance) {
+		const uint8_t *glyph;
+		unsigned int bits = 0, first = 0, last = cell;
 
-		if (pixel_size == 7) {
-			source_y = (unsigned int)local_y * 8 / 7;
-			source_y_end = ((unsigned int)local_y + 1) * 8 / 7;
-		} else {
-			source_y = (unsigned int)((local_y * 2 + 1) * 8 /
-			    ((int64_t)pixel_size * 2));
-			source_y_end = source_y + 1;
-		}
-		for (x = 0; x < cell; x++) {
-			int64_t target_x = left +
-			    (int64_t)character * advance + x;
-			unsigned int source_x, source_y_index, source_x_end;
-			int set = 0;
+		if (left >= region->x + region->width)
+			break;
+		if (left + cell <= region->x)
+			continue;
+		glyph = eqml_font8x8[run_character(run, character) - 0x20];
+		for (y_index = source_y; y_index < source_y_end; y_index++)
+			bits |= glyph[y_index];
+		if (bits == 0)
+			continue;
+		if (left < region->x)
+			first = (unsigned int)(region->x - left);
+		if (left + cell > region->x + region->width)
+			last = (unsigned int)(region->x + region->width - left);
+		for (x = first; x < last; x++) {
+			uint16_t *pixel;
 
-			if (target_x < region->x || target_x >= region->x + region->width)
+			if ((bits & columns[x]) == 0)
 				continue;
-			if (cell < 8) {
-				source_x = x * 8 / cell;
-				source_x_end = (x + 1) * 8 / cell;
-			} else {
-				source_x = (x * 2 + 1) * 8 / (cell * 2);
-				source_x_end = source_x + 1;
-			}
-			for (source_y_index = source_y;
-			    source_y_index < source_y_end; source_y_index++) {
-				unsigned int source_x_index;
-
-				for (source_x_index = source_x;
-				    source_x_index < source_x_end; source_x_index++)
-					if ((eqml_font8x8[glyph - 0x20][source_y_index] &
-					    (1u << source_x_index)) != 0)
-						set = 1;
-			}
-			if (set)
-				line[target_x] = blend565(line[target_x],
-				    text->color, transparency);
+			pixel = &line[(int32_t)left + (int32_t)x];
+			*pixel = blend565(*pixel, text->color, transparency);
 		}
 	}
 }
