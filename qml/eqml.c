@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -202,6 +203,69 @@ blend565(uint16_t dst, uint16_t src, unsigned int transparency)
 	return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+/* A word holds two pixels; the type can alias the pixel arrays. */
+typedef uint32_t __attribute__((__may_alias__)) pixel_pair;
+
+static void
+fill565(uint16_t *pixels, size_t count, uint16_t color)
+{
+	const uint32_t pair = (uint32_t)color << 16 | color;
+	pixel_pair *p;
+
+	if (count != 0 && ((uintptr_t)pixels & 2U) != 0) {
+		*pixels++ = color;
+		count--;
+	}
+	p = (pixel_pair *)(void *)pixels;
+	for (; count >= 16; count -= 16, p += 8) {
+		p[0] = pair;
+		p[1] = pair;
+		p[2] = pair;
+		p[3] = pair;
+		p[4] = pair;
+		p[5] = pair;
+		p[6] = pair;
+		p[7] = pair;
+	}
+	for (; count >= 2; count -= 2)
+		*p++ = pair;
+	if (count != 0)
+		*(uint16_t *)(void *)p = color;
+}
+
+/* Return the last item that hides all earlier ones on this row, or -1. */
+static ptrdiff_t
+covering_item(const struct eqml_scene *scene, const struct eqml_region *region,
+    uint16_t y)
+{
+	size_t i;
+
+	for (i = scene->item_count; i-- > 0;) {
+		const struct eqml_item *item = &scene->items[i];
+		int64_t left, top, width, height;
+
+		if (item->transparency != 0)
+			continue;
+		if (item->kind == EQML_RECT) {
+			left = item->data.rect.x;
+			top = item->data.rect.y;
+			width = item->data.rect.width;
+			height = item->data.rect.height;
+		} else if (item->kind == EQML_IMAGE &&
+		    item->data.image.bitmap->alpha == NULL) {
+			left = item->data.image.x;
+			top = item->data.image.y;
+			width = item->data.image.bitmap->width;
+			height = item->data.image.bitmap->height;
+		} else
+			continue;
+		if (left <= region->x && top <= y && top + height > y &&
+		    left + width >= region->x + region->width)
+			return (ptrdiff_t)i;
+	}
+	return -1;
+}
+
 static void
 draw_image_row(const struct eqml_region *region, const struct eqml_image *img,
     uint16_t y, uint16_t *line, uint8_t transparency)
@@ -312,11 +376,13 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 	if (region->width == 0 || region->height == 0)
 		return 0;
 	for (y = region->y; y < region->y + region->height; y++) {
+		const ptrdiff_t cover = covering_item(scene, region, y);
 		size_t i;
 
-		for (i = region->x; i < (size_t)region->x + region->width; i++)
-			line[i] = scene->background;
-		for (i = 0; i < scene->item_count; i++) {
+		if (cover < 0)
+			fill565(line + region->x, region->width,
+			    scene->background);
+		for (i = cover < 0 ? 0 : (size_t)cover; i < scene->item_count; i++) {
 			const struct eqml_item *item = &scene->items[i];
 
 			if (item->kind == EQML_IMAGE) {
@@ -338,6 +404,13 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 					left = region->x;
 				if (right > region->x + region->width)
 					right = region->x + region->width;
+				if (item->transparency == 0) {
+					if (right > left)
+						fill565(line + left,
+						    (size_t)(right - left),
+						    rect->color);
+					continue;
+				}
 				for (x = left; x < right; x++)
 					line[x] = blend565(line[x], rect->color,
 					    item->transparency);

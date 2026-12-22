@@ -72,6 +72,11 @@ set. The renderer uses a caller-owned line buffer and fixed-size per-text
 formatting state. It formats bound text only for rows intersecting that item
 and does not allocate a framebuffer or heap memory.
 
+Opaque rectangles and the background are filled with 32-bit writes. If an
+opaque rectangle or an opaque image covers the full width of the region on a
+row, the renderer does not draw the background and the earlier items on that
+row. The pixels are the same as with item-by-item painting.
+
 ### Compiled images
 
 An `EQML_IMAGE` places an immutable bitmap at a signed scene position.
@@ -238,7 +243,8 @@ make -C qml/tests test \
 The fixture checks changed pixels for values `21` and `-8`, `INT32_MIN`,
 failure propagation, all printable glyphs, ordered mixed Rectangle/Text
 painting, parent-relative text centering, rectangle clipping and zero-size
-rectangles. Compile the EmberBSD backend
+rectangles. It also compares random layers of rectangles and images with a
+simple reference painter. Compile the EmberBSD backend
 with the target compiler and the matching target sysroot, for example:
 
 ```sh

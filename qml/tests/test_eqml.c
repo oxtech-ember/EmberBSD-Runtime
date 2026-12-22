@@ -337,6 +337,145 @@ test_unknown_item_kind(void)
 	assert(capture.rows == 0);
 }
 
+static uint32_t random_state = 1;
+
+static uint32_t
+next_random(uint32_t limit)
+{
+	random_state = random_state * 1103515245U + 12345U;
+	return (random_state >> 16) % limit;
+}
+
+static uint16_t
+blend_reference(uint16_t dst, uint16_t src, unsigned int t)
+{
+	const unsigned int a = 255 - t;
+	const unsigned int r = ((src >> 11) * a + (dst >> 11) * t + 127) / 255;
+	const unsigned int g = (((src >> 5) & 63U) * a +
+	    ((dst >> 5) & 63U) * t + 127) / 255;
+	const unsigned int b = ((src & 31U) * a + (dst & 31U) * t + 127) / 255;
+
+	return (uint16_t)(r << 11 | g << 5 | b);
+}
+
+static int
+capture_part(void *cookie, uint16_t y, const uint16_t *pixels, uint16_t width)
+{
+	struct capture *capture = cookie;
+
+	assert(width <= WIDTH && y < HEIGHT);
+	memcpy(capture->pixels + (size_t)y * WIDTH, pixels,
+	    (size_t)width * sizeof(*pixels));
+	capture->rows++;
+	return 0;
+}
+
+/* Compare with a painter that handles one item and one pixel at a time. */
+static void
+test_random_layers(void)
+{
+	enum { ITEMS = 5, IMAGE_W = 40, IMAGE_H = 30 };
+	static uint16_t pixels[IMAGE_W * IMAGE_H];
+	static uint8_t alpha[IMAGE_W * IMAGE_H];
+	struct eqml_bitmap bitmaps[2];
+	unsigned int round;
+	size_t i;
+
+	for (i = 0; i < IMAGE_W * IMAGE_H; i++) {
+		pixels[i] = (uint16_t)next_random(65536);
+		alpha[i] = (uint8_t)next_random(256);
+	}
+	bitmaps[0] = (struct eqml_bitmap){ IMAGE_W, IMAGE_H, pixels,
+	    IMAGE_W * IMAGE_H, NULL, 0 };
+	bitmaps[1] = bitmaps[0];
+	bitmaps[1].alpha = alpha;
+	bitmaps[1].alpha_count = IMAGE_W * IMAGE_H;
+	for (round = 0; round < 4000; round++) {
+		struct eqml_item items[ITEMS];
+		struct eqml_region region;
+		struct eqml_scene scene = { .width = WIDTH, .height = HEIGHT,
+		    .items = items };
+		struct capture capture = { .fail_at = -1 };
+		/* Unused pixels show a write outside the region. */
+		uint16_t line[WIDTH + 2];
+		unsigned int x, y;
+
+		/* One call per statement keeps the sequence the same everywhere. */
+		scene.background = (uint16_t)next_random(65536);
+		scene.item_count = next_random(ITEMS + 1);
+		region.x = (uint16_t)next_random(WIDTH);
+		region.y = (uint16_t)next_random(HEIGHT);
+		region.width = (uint16_t)(1 + next_random(WIDTH - region.x));
+		region.height = (uint16_t)(1 + next_random(HEIGHT - region.y));
+		for (i = 0; i < ITEMS; i++) {
+			memset(&items[i], 0, sizeof(items[i]));
+			items[i].transparency = next_random(3) != 0 ? 0 :
+			    (uint8_t)next_random(256);
+			if (next_random(4) == 0) {
+				struct eqml_image *image = &items[i].data.image;
+
+				items[i].kind = EQML_IMAGE;
+				image->x = (int32_t)next_random(WIDTH) - 20;
+				image->y = (int32_t)next_random(HEIGHT) - 15;
+				image->bitmap = &bitmaps[next_random(2)];
+			} else {
+				struct eqml_rect *rect = &items[i].data.rect;
+
+				items[i].kind = EQML_RECT;
+				rect->x = (int32_t)next_random(WIDTH) - 30;
+				rect->y = (int32_t)next_random(HEIGHT) - 30;
+				rect->width = (uint16_t)next_random(2 * WIDTH);
+				rect->height = (uint16_t)next_random(2 * HEIGHT);
+				rect->color = (uint16_t)next_random(65536);
+			}
+		}
+		for (i = 0; i < WIDTH + 2; i++)
+			line[i] = 0xa5a5;
+		assert(eqml_render_region(&scene, NULL, &region, line + 1,
+		    WIDTH, capture_part, &capture) == 0);
+		assert(capture.rows == region.height);
+		for (x = 0; x < WIDTH + 2; x++)
+			assert((x >= region.x + 1U &&
+			    x < region.x + region.width + 1U) || line[x] == 0xa5a5);
+		for (y = region.y; y < region.y + region.height; y++) {
+			for (x = 0; x < region.width; x++) {
+				const int32_t px = (int32_t)(region.x + x);
+				uint16_t want = scene.background;
+
+				for (i = 0; i < scene.item_count; i++) {
+					const struct eqml_rect *q =
+					    &items[i].data.rect;
+					const struct eqml_image *m =
+					    &items[i].data.image;
+					unsigned int o = 255U -
+					    items[i].transparency;
+					size_t at;
+
+					if (items[i].kind == EQML_RECT) {
+						if (px >= q->x && px < q->x + q->width &&
+						    (int32_t)y >= q->y &&
+						    (int32_t)y < q->y + q->height)
+							want = blend_reference(want,
+							    q->color, 255U - o);
+						continue;
+					}
+					if (px < m->x || px >= m->x + IMAGE_W ||
+					    (int32_t)y < m->y ||
+					    (int32_t)y >= m->y + IMAGE_H)
+						continue;
+					at = (size_t)(((int32_t)y - m->y) *
+					    IMAGE_W + px - m->x);
+					if (m->bitmap->alpha != NULL)
+						o = (o * alpha[at] + 127U) / 255U;
+					want = blend_reference(want, pixels[at],
+					    255U - o);
+				}
+				assert(capture.pixels[y * WIDTH + x] == want);
+			}
+		}
+	}
+}
+
 int
 main(void)
 {
@@ -347,6 +486,7 @@ main(void)
 	test_mixed_items_order_and_clipping();
 	test_text_center_uses_parent_extent();
 	test_unknown_item_kind();
-	puts("eqml renderer: 7 tests passed");
+	test_random_layers();
+	puts("eqml renderer: 8 tests passed");
 	return 0;
 }
