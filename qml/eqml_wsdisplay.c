@@ -9,9 +9,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "eqml_input.h"
 #include "eqml_wsdisplay.h"
 
 static int
@@ -88,8 +90,10 @@ fail:
 	return -1;
 }
 
+/* A place for rows: the framebuffer, or a picture with the same layout. */
 struct viewport {
-	struct eqml_wsdisplay *display;
+	uint8_t *pixels;
+	size_t stride;
 	uint16_t x, y;
 };
 
@@ -97,27 +101,422 @@ static int
 present_row(void *cookie, uint16_t y, const uint16_t *pixels, uint16_t width)
 {
 	const struct viewport *v = cookie;
-	struct eqml_wsdisplay *d = v->display;
-	uint8_t *row = d->framebuffer + (size_t)(y + v->y) * d->stride;
+	uint8_t *row = v->pixels + (size_t)(y + v->y) * v->stride;
 
 	memcpy(row + (size_t)v->x * sizeof(*pixels), pixels, (size_t)width * sizeof(*pixels));
 	return 0;
 }
+
+/* A region to draw, with the arguments of the caller. */
+struct prepared {
+	const struct eqml_scene *scene;
+	const int32_t *values;
+	uint16_t x, y;
+	struct eqml_region region;
+	uint16_t *line;
+	size_t line_pixels;
+};
+
+static int
+draw_with_cpu(struct eqml_wsdisplay *display, const struct prepared *p)
+{
+	struct viewport viewport = { display->framebuffer, display->stride,
+	    (uint16_t)(p->x + p->region.x), p->y };
+
+	return eqml_render_region(p->scene, p->values, &p->region, p->line,
+	    p->line_pixels, present_row, &viewport);
+}
+
+#ifdef WSDISPLAYIO_COMPOSE
+
+#define MAX_REGIONS 8
+#define MAX_DRAWS 32
+#define MAX_PIECES 16
+
+struct picture {
+	const struct eqml_bitmap *bitmap;
+	size_t offset;
+};
+
+/* Memory that the pixel processor can read. The back picture is first, and the
+ * images follow it: RGB565 if they are opaque, or ARGB8888. The memory has
+ * pieces, and each picture is fully in one of them. */
+struct eqml_surface {
+	uint8_t *map;
+	size_t size;
+	uint64_t offset; /* of the memory in the display mapping */
+	struct prepared prepared[MAX_REGIONS];
+	size_t prepared_count;
+	struct wsdisplayio_compose_op ops[WSCOMPOSE_MAX_OPS];
+	uint32_t op_count;
+	size_t picture_count;
+	struct picture pictures[];
+};
+
+static void
+drop_surface(struct eqml_wsdisplay *display)
+{
+	struct eqml_surface *s = display->surface;
+
+	display->surface = NULL;
+	if (s == NULL)
+		return;
+	if (s->map != NULL)
+		(void)munmap(s->map, s->size);
+	free(s);
+}
+
+static const struct eqml_bitmap *
+scene_bitmap(const struct eqml_scene *scene, size_t index)
+{
+	const struct eqml_node *n = &scene->program->nodes[index];
+
+	return n->kind == EQML_NODE_IMAGE ? n->bitmap : NULL;
+}
+
+static const struct picture *
+find_picture(const struct eqml_surface *s, const struct eqml_bitmap *bitmap)
+{
+	size_t i;
+
+	for (i = 0; i < s->picture_count; i++)
+		if (s->pictures[i].bitmap == bitmap)
+			return &s->pictures[i];
+	return NULL;
+}
+
+static void
+upload(uint8_t *to, const struct eqml_bitmap *bitmap)
+{
+	uint32_t *argb = (uint32_t *)(void *)to;
+	size_t i;
+
+	if (bitmap->alpha == NULL) {
+		memcpy(to, bitmap->pixels,
+		    bitmap->pixel_count * sizeof(*bitmap->pixels));
+		return;
+	}
+	for (i = 0; i < bitmap->pixel_count; i++) {
+		const uint32_t p = bitmap->pixels[i];
+		const uint32_t r = p >> 11, g = p >> 5 & 63U, b = p & 31U;
+
+		argb[i] = (uint32_t)bitmap->alpha[i] << 24 |
+		    (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 |
+		    (b << 3 | b >> 2);
+	}
+}
+
+/* Take room in the first piece that has enough. Return SIZE_MAX if none has.
+ * Images start on a cache line, so that the CPU and the pixel processor never
+ * write to the same one. */
+static size_t
+take_room(size_t *used, size_t bytes, size_t piece)
+{
+	size_t i;
+
+	if (bytes > piece)
+		return SIZE_MAX;
+	for (i = 0; i < MAX_PIECES; i++) {
+		const size_t start = (used[i] + 63) & ~(size_t)63;
+
+		if (start <= piece && bytes <= piece - start) {
+			used[i] = start + bytes;
+			return i * piece + start;
+		}
+	}
+	return SIZE_MAX;
+}
+
+int
+eqml_wsdisplay_accelerate(struct eqml_wsdisplay *display,
+    const struct eqml_scene *scene)
+{
+	struct wsdisplayio_surface memory = {0};
+	struct eqml_surface *s;
+	size_t used[MAX_PIECES] = {0};
+	size_t i, piece, pieces, planned, size;
+	int saved_errno;
+
+	if (display == NULL || display->framebuffer == NULL ||
+	    display->surface != NULL || scene == NULL ||
+	    scene->program == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (display->stride % sizeof(uint16_t) != 0 ||
+	    display->stride / sizeof(uint16_t) > WSCOMPOSE_MAX_PITCH) {
+		errno = ENOTSUP;
+		return -1;
+	}
+	if (ioctl(display->fd, WSDISPLAYIO_GET_SURFACE, &memory) == -1)
+		return -1;
+	if (memory.piece % 64 != 0 || memory.piece > SIZE_MAX / MAX_PIECES ||
+	    memory.piece < display->map_size) {
+		errno = ENOTSUP;
+		return -1;
+	}
+	piece = (size_t)memory.piece;
+	s = calloc(1, sizeof(*s) +
+	    scene->program->node_count * sizeof(s->pictures[0]));
+	if (s == NULL)
+		return -1;
+	(void)take_room(used, display->map_size, piece);
+	for (i = 0; i < scene->program->node_count; i++) {
+		const struct eqml_bitmap *bitmap = scene_bitmap(scene, i);
+		size_t offset;
+
+		if (!eqml_bitmap_valid(bitmap) ||
+		    find_picture(s, bitmap) != NULL)
+			continue;
+		if (bitmap->pixel_count > SIZE_MAX / sizeof(uint32_t))
+			continue;
+		offset = take_room(used, bitmap->pixel_count *
+		    (bitmap->alpha == NULL ? sizeof(uint16_t) : sizeof(uint32_t)),
+		    piece);
+		/* The CPU draws the regions with an image that has no room. */
+		if (offset == SIZE_MAX)
+			continue;
+		s->pictures[s->picture_count++] =
+		    (struct picture){ .bitmap = bitmap, .offset = offset };
+	}
+	/* The pieces fill in sequence. With less memory than all images need, the
+	 * hardware can still draw those in the first pieces. */
+	for (pieces = 0; pieces < MAX_PIECES && used[pieces] != 0;)
+		pieces++;
+	for (;; pieces--) {
+		size = (pieces - 1) * piece + used[pieces - 1];
+		memory.size = size;
+		if (ioctl(display->fd, WSDISPLAYIO_GET_SURFACE, &memory) == 0)
+			break;
+		if (errno != ENOMEM || pieces == 1)
+			goto fail;
+	}
+	for (i = 0, planned = s->picture_count, s->picture_count = 0;
+	    i < planned; i++)
+		if (s->pictures[i].offset < size)
+			s->pictures[s->picture_count++] = s->pictures[i];
+	s->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+	    display->fd, (off_t)memory.offset);
+	if (s->map == MAP_FAILED) {
+		s->map = NULL;
+		goto fail;
+	}
+	s->size = size;
+	s->offset = memory.offset;
+	for (i = 0; i < s->picture_count; i++)
+		upload(s->map + s->pictures[i].offset, s->pictures[i].bitmap);
+	display->surface = s;
+	return 0;
+
+fail:
+	saved_errno = errno;
+	free(s);
+	errno = saved_errno;
+	return -1;
+}
+
+static int
+submit(struct eqml_wsdisplay *display)
+{
+	struct eqml_surface *s = display->surface;
+	struct wsdisplayio_compose request = { .count = s->op_count,
+	    .ops = s->ops };
+
+	if (s->op_count == 0)
+		return 0;
+	s->op_count = 0;
+	return ioctl(display->fd, WSDISPLAYIO_COMPOSE, &request);
+}
+
+static struct wsdisplayio_compose_op *
+next_op(struct eqml_wsdisplay *display)
+{
+	struct eqml_surface *s = display->surface;
+
+	if (s->op_count == WSCOMPOSE_MAX_OPS && submit(display) == -1)
+		return NULL;
+	return &s->ops[s->op_count++];
+}
+
+/* Prepare the draws of a region in the back picture. Return 0 if this is not
+ * possible with the hardware, and -1 if it failed. */
+static int
+prepare(struct eqml_wsdisplay *display, const struct prepared *p)
+{
+	struct eqml_surface *s = display->surface;
+	const uint32_t pitch = (uint32_t)(display->stride / sizeof(uint16_t));
+	struct eqml_draw draws[MAX_DRAWS];
+	size_t i, count;
+
+	count = eqml_compose_region(p->scene, &p->region, draws, MAX_DRAWS);
+	for (i = 0; i < count; i++)
+		if (draws[i].kind != EQML_FILL &&
+		    find_picture(s, draws[i].bitmap) == NULL)
+			count = 0;
+	if (count == 0)
+		return 0;
+	for (i = 0; i < count; i++) {
+		const struct eqml_draw *draw = &draws[i];
+		struct wsdisplayio_compose_op *op = next_op(display);
+
+		if (op == NULL)
+			return -1;
+		*op = (struct wsdisplayio_compose_op){
+			.op = draw->kind == EQML_FILL ? WSCOMPOSE_FILL :
+			    draw->kind == EQML_COPY ? WSCOMPOSE_COPY :
+			    WSCOMPOSE_BLEND,
+			.width = draw->width, .height = draw->height,
+			.dst_pitch = pitch, .color = draw->color,
+			.opacity = draw->opacity,
+			.dst = s->offset + ((uint64_t)(p->y + draw->y) * pitch +
+			    p->x + draw->x) * sizeof(uint16_t)
+		};
+		if (draw->kind != EQML_FILL) {
+			op->src_pitch = draw->bitmap->width;
+			op->src = s->offset +
+			    find_picture(s, draw->bitmap)->offset +
+			    ((uint64_t)draw->source_y * draw->bitmap->width +
+			    draw->source_x) * (draw->kind == EQML_COPY ?
+			    sizeof(uint16_t) : sizeof(uint32_t));
+		}
+	}
+	return 1;
+}
+
+/* Copy the prepared regions to the screen. */
+static int
+show(struct eqml_wsdisplay *display)
+{
+	struct eqml_surface *s = display->surface;
+	const uint32_t pitch = (uint32_t)(display->stride / sizeof(uint16_t));
+	size_t i;
+
+	/* All copies must be in one request, to appear together. */
+	if (s->op_count + s->prepared_count > WSCOMPOSE_MAX_OPS &&
+	    submit(display) == -1)
+		return -1;
+	for (i = 0; i < s->prepared_count; i++) {
+		const struct prepared *p = &s->prepared[i];
+		const uint64_t at = ((uint64_t)(p->y + p->region.y) * pitch +
+		    p->x + p->region.x) * sizeof(uint16_t);
+
+		s->ops[s->op_count++] = (struct wsdisplayio_compose_op){
+			.op = WSCOMPOSE_COPY, .width = p->region.width,
+			.height = p->region.height, .src_pitch = pitch,
+			.dst_pitch = pitch, .src = s->offset + at, .dst = at
+		};
+	}
+	return submit(display);
+}
+
+/* The hardware failed: stop its use and draw the prepared regions again. */
+static int
+leave_surface(struct eqml_wsdisplay *display)
+{
+	struct prepared again[MAX_REGIONS];
+	const size_t count = display->surface->prepared_count;
+	size_t i;
+
+	memcpy(again, display->surface->prepared, sizeof(again));
+	drop_surface(display);
+	for (i = 0; i < count; i++)
+		if (draw_with_cpu(display, &again[i]) == -1)
+			return -1;
+	return 0;
+}
+
+int
+eqml_wsdisplay_flush(struct eqml_wsdisplay *display)
+{
+	if (display == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (display->surface == NULL || display->surface->prepared_count == 0)
+		return 0;
+	if (show(display) == -1)
+		return leave_surface(display);
+	display->surface->prepared_count = 0;
+	return 0;
+}
+
+static int
+present_prepared(struct eqml_wsdisplay *display, const struct prepared *p)
+{
+	struct eqml_surface *s;
+	int result;
+
+	if (p->region.width == 0 || p->region.height == 0 ||
+	    p->region.x + p->region.width > p->scene->width ||
+	    p->region.y + p->region.height > p->scene->height ||
+	    display->surface == NULL)
+		return draw_with_cpu(display, p);
+	if (display->surface->prepared_count == MAX_REGIONS &&
+	    eqml_wsdisplay_flush(display) == -1)
+		return -1;
+	s = display->surface;
+	if (s == NULL)
+		return draw_with_cpu(display, p);
+	result = prepare(display, p);
+	if (result == 0) {
+		struct viewport viewport = { s->map, display->stride,
+		    (uint16_t)(p->x + p->region.x), p->y };
+
+		if (eqml_render_region(p->scene, p->values, &p->region,
+		    p->line, p->line_pixels, present_row, &viewport) == -1)
+			return -1;
+	}
+	s->prepared[s->prepared_count++] = *p;
+	return result == -1 ? leave_surface(display) : 0;
+}
+
+#else
+
+static void
+drop_surface(struct eqml_wsdisplay *display)
+{
+	(void)display;
+}
+
+int
+eqml_wsdisplay_accelerate(struct eqml_wsdisplay *display,
+    const struct eqml_scene *scene)
+{
+	(void)display;
+	(void)scene;
+	errno = ENOTSUP;
+	return -1;
+}
+
+int
+eqml_wsdisplay_flush(struct eqml_wsdisplay *display)
+{
+	(void)display;
+	return 0;
+}
+
+static int
+present_prepared(struct eqml_wsdisplay *display, const struct prepared *p)
+{
+	return draw_with_cpu(display, p);
+}
+
+#endif
 
 int
 eqml_wsdisplay_present_region_at(struct eqml_wsdisplay *display,
     const struct eqml_scene *scene, const int32_t *values, uint16_t x, uint16_t y,
     const struct eqml_region *region, uint16_t *line, size_t line_pixels)
 {
-	struct viewport viewport = { display, x, y };
 	if (display == NULL || display->framebuffer == NULL || scene == NULL || region == NULL ||
 	    x > display->width || scene->width > display->width - x ||
 	    y > display->height || scene->height > display->height - y || region->x > scene->width) {
 		errno = EINVAL;
 		return -1;
 	}
-	viewport.x = (uint16_t)(x + region->x);
-	return eqml_render_region(scene, values, region, line, line_pixels, present_row, &viewport);
+	const struct prepared p = { .scene = scene, .values = values, .x = x,
+	    .y = y, .region = *region, .line = line, .line_pixels = line_pixels };
+	return present_prepared(display, &p);
 }
 
 int
@@ -130,8 +529,10 @@ eqml_wsdisplay_present_at(struct eqml_wsdisplay *display,
 		return -1;
 	}
 	const struct eqml_region full = { 0, 0, scene->width, scene->height };
-	return eqml_wsdisplay_present_region_at(display, scene, values, x, y, &full,
-	    line, line_pixels);
+	if (eqml_wsdisplay_present_region_at(display, scene, values, x, y, &full,
+	    line, line_pixels) == -1)
+		return -1;
+	return eqml_wsdisplay_flush(display);
 }
 
 int
@@ -156,6 +557,7 @@ eqml_wsdisplay_close(struct eqml_wsdisplay *display)
 		errno = EINVAL;
 		return -1;
 	}
+	drop_surface(display);
 	if (display->framebuffer != NULL &&
 	    munmap(display->framebuffer, display->map_size) == -1)
 		error = errno;

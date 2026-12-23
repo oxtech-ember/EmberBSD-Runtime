@@ -216,7 +216,23 @@ scene at a caller-selected position and preserves pixels outside that viewport. 
 previous display mode and closes the device. The backend is specific to the
 EmberBSD/NetBSD wsdisplay ABI; the portable renderer itself uses no OS APIs.
 
-All three public operations return 0 on success, -1 on failure and set `errno`.
+`eqml_wsdisplay_accelerate()` lets the pixel processor of the display draw, if
+the kernel has one (`WSDISPLAYIO_COMPOSE`). It copies the images of the scene to
+memory that the hardware reads. Call it after the first presentation, because
+these copies take time. On failure the program continues without the hardware.
+After success, `eqml_wsdisplay_present_region_at()` prepares a region in a back
+picture, and `eqml_wsdisplay_flush()` copies all prepared regions to the screen
+together. Call the flush after `eqml_ui_present()`; without the hardware it does
+nothing. The scene, the values and the line buffer must stay valid until then.
+`eqml_compose_region()` makes the list of draws. A region that has only images,
+opaque rectangles and the background goes to the hardware. The CPU draws other
+regions into the back picture: those with text, with a translucent rectangle,
+with a translucent image that has no alpha, or with an image that is not in the
+compiled scene. The hardware can round a blended color channel by one step to
+the other side. If the hardware fails, the CPU draws the prepared regions again,
+and all later ones.
+
+All public operations return 0 on success, -1 on failure and set `errno`.
 They do not install signal handlers or own process lifetime; applications
 choose their event loop and close the backend during normal shutdown.
 

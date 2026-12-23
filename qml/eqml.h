@@ -120,4 +120,23 @@ int eqml_render_region(const struct eqml_scene *, const int32_t *values,
     const struct eqml_region *, uint16_t *line, size_t line_pixels,
     eqml_write_row_fn, void *);
 
+enum eqml_draw_kind { EQML_FILL, EQML_COPY, EQML_BLEND };
+
+/* One rectangle for a pixel processor. x and y are scene coordinates. */
+struct eqml_draw {
+	enum eqml_draw_kind kind;
+	uint16_t x, y, width, height;
+	uint16_t color; /* EQML_FILL */
+	uint8_t opacity; /* EQML_BLEND, 255 = opaque */
+	const struct eqml_bitmap *bitmap; /* its rectangle starts at source_* */
+	uint16_t source_x, source_y;
+};
+
+/* Describe a region as draws in sequence, which give the picture that
+ * eqml_render_region() gives. A copy uses an opaque bitmap, and a blend uses
+ * one with alpha. Return the number of draws, or 0 if the region has other
+ * contents or needs more than the limit. */
+size_t eqml_compose_region(const struct eqml_scene *,
+    const struct eqml_region *, struct eqml_draw *, size_t limit);
+
 #endif /* EQML_H */

@@ -305,10 +305,10 @@ near_item(const struct near_items *near, size_t index)
 	return near->all != NULL ? &near->all[index] : near->list[index];
 }
 
-/* Return the last item that hides all earlier ones on this row, or -1. */
+/* Return the last item that hides all earlier ones on these rows, or -1. */
 static ptrdiff_t
 covering_item(const struct near_items *near, const struct eqml_region *region,
-    uint16_t y)
+    unsigned int first, unsigned int end)
 {
 	size_t i;
 
@@ -331,7 +331,7 @@ covering_item(const struct near_items *near, const struct eqml_region *region,
 			height = item->data.image.bitmap->height;
 		} else
 			continue;
-		if (left <= region->x && top <= y && top + height > y &&
+		if (left <= region->x && top <= first && top + height >= end &&
 		    left + width >= region->x + region->width)
 			return (ptrdiff_t)i;
 	}
@@ -463,7 +463,8 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 		return 0;
 	find_near_items(scene, region, &near);
 	for (y = region->y; y < region->y + region->height; y++) {
-		const ptrdiff_t cover = covering_item(&near, region, y);
+		const ptrdiff_t cover = covering_item(&near, region, y,
+		    y + 1U);
 		size_t i;
 
 		if (cover < 0)
@@ -526,6 +527,91 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 		}
 	}
 	return 0;
+}
+
+/* Limit a draw to the region. Return 0 if nothing stays. */
+static int
+clip_draw(const struct eqml_region *region, int32_t x, int32_t y,
+    uint16_t width, uint16_t height, struct eqml_draw *draw)
+{
+	int64_t left = x, right = left + width, top = y, bottom = top + height;
+
+	if (left < region->x)
+		left = region->x;
+	if (right > region->x + region->width)
+		right = region->x + region->width;
+	if (top < region->y)
+		top = region->y;
+	if (bottom > region->y + region->height)
+		bottom = region->y + region->height;
+	if (left >= right || top >= bottom)
+		return 0;
+	draw->x = (uint16_t)left;
+	draw->y = (uint16_t)top;
+	draw->width = (uint16_t)(right - left);
+	draw->height = (uint16_t)(bottom - top);
+	draw->source_x = (uint16_t)(left - x);
+	draw->source_y = (uint16_t)(top - y);
+	return 1;
+}
+
+size_t
+eqml_compose_region(const struct eqml_scene *scene,
+    const struct eqml_region *region, struct eqml_draw *draws, size_t limit)
+{
+	struct near_items near;
+	ptrdiff_t cover;
+	size_t i, count = 0;
+
+	if (scene == NULL || region == NULL || draws == NULL || limit == 0 ||
+	    region->width == 0 || region->height == 0 ||
+	    region->x + region->width > scene->width ||
+	    region->y + region->height > scene->height ||
+	    (scene->item_count != 0 && scene->items == NULL))
+		return 0;
+	for (i = 0; i < scene->item_count; i++)
+		if (scene->items[i].kind == EQML_IMAGE &&
+		    !eqml_bitmap_valid(scene->items[i].data.image.bitmap))
+			return 0;
+	find_near_items(scene, region, &near);
+	cover = covering_item(&near, region, region->y,
+	    (unsigned int)region->y + region->height);
+	if (cover < 0)
+		draws[count++] = (struct eqml_draw){ .kind = EQML_FILL,
+		    .x = region->x, .y = region->y, .width = region->width,
+		    .height = region->height, .color = scene->background };
+	for (i = cover < 0 ? 0 : (size_t)cover; i < near.count; i++) {
+		const struct eqml_item *item = near_item(&near, i);
+		struct eqml_draw draw = { .kind = EQML_FILL };
+
+		if (item->transparency == 255)
+			continue;
+		if (item->kind == EQML_RECT && item->transparency == 0) {
+			const struct eqml_rect *rect = &item->data.rect;
+
+			draw.color = rect->color;
+			if (!clip_draw(region, rect->x, rect->y, rect->width,
+			    rect->height, &draw))
+				continue;
+		} else if (item->kind == EQML_IMAGE &&
+		    (item->data.image.bitmap->alpha != NULL ||
+		    item->transparency == 0)) {
+			const struct eqml_image *image = &item->data.image;
+
+			draw.bitmap = image->bitmap;
+			draw.kind = image->bitmap->alpha != NULL ? EQML_BLEND :
+			    EQML_COPY;
+			draw.opacity = (uint8_t)(255 - item->transparency);
+			if (!clip_draw(region, image->x, image->y,
+			    image->bitmap->width, image->bitmap->height, &draw))
+				continue;
+		} else
+			return 0;
+		if (count == limit)
+			return 0;
+		draws[count++] = draw;
+	}
+	return count;
 }
 
 int
