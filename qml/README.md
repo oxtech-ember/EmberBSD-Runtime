@@ -75,7 +75,8 @@ and does not allocate a framebuffer or heap memory.
 Opaque rectangles and the background are filled with 32-bit writes. If an
 opaque rectangle or an opaque image covers the full width of the region on a
 row, the renderer does not draw the background and the earlier items on that
-row. The pixels are the same as with item-by-item painting.
+row. Before the first row it lists up to 64 visible items that touch the region
+and looks only at these. The pixels are the same as with item-by-item painting.
 
 ### Compiled images
 
@@ -139,6 +140,8 @@ For a compiled linear `Behavior on x` or `Behavior on y`, a handler reads
 the current local integer position with `eqml_ui_coordinate()`. It writes
 the target and the declared duration in milliseconds with
 `eqml_ui_set_coordinate()`. A duration of zero applies the value immediately.
+`eqml_ui_animate()` also takes one of the `eqml_easing` curves, which have the
+formulas of the QML `Easing` types. They use integer arithmetic.
 An anchor controls its own axis, and a write to that axis fails with `EINVAL`.
 An invalid read returns zero and sets `errno` to `EINVAL`.
 
@@ -163,26 +166,40 @@ press-and-hold deadline. The animation requests samples at 16 ms intervals
 and at the exact final deadline. A late sample advances directly to the
 current time. The timeout returns to -1 once all pending work completes.
 
+### Declared animations
+
+`struct eqml_program` can list `eqml_track` records: animations that the scene
+declares for `x`, `y` or the opacity of a node. A track is a list of keys with a
+target value, a duration and a curve, or with a pause. It can repeat for a number
+of times or without an end. All tracks start at the first `eqml_ui_tick()`, so
+the timeout is zero before it. Each value depends only on the time since then:
+a late frame skips motion and does not slow it. The tracks need no storage at run
+time. `eqml_ui_create()` refuses two tracks for one property and a track for a
+property that an anchor or a press binding controls. After the last finite track
+ends, the tracks request no more ticks.
+
 ### Partial presentation
 
 For a retained framebuffer at a fixed viewport, call `eqml_ui_present()`
 with a synchronous presentation callback. The first call covers the whole
-scene. Later calls cover the accumulated union of the old and new painted
-bounds, clipped to the scene. The union includes descendant text which can
+scene. Later calls cover the old and new painted bounds, clipped to the scene.
+The UI joins bounds that are near each other and calls the callback for each of
+at most eight regions, so small nodes far apart do not repaint the area between
+them. The bounds include descendant text which can
 extend beyond its parent. Changing a string damages the old and new visible
 glyph bounds of every text node that shares its slot; transparent or hidden
 text contributes no bounds. Layout changes caused by the new text also damage
 the old and new bounds of dependent items. A failed layout or text-change
 handler invalidates the full scene, and nested text-change handlers request a
-full redraw because they may update unrelated state. The UI stores one pending
-rectangle and reuses its existing flat draw list.
+full redraw because they may update unrelated state. The UI stores the pending
+regions and reuses its existing flat draw list.
 
 The callback can pass the borrowed frame and region to
 `eqml_wsdisplay_present_region_at()` with the same viewport offset and
 full-width line buffer as a full presentation. The renderer paints the
 background and intersecting items in their original order, including items
-that overlap a previous position. A failed callback leaves the full region
-pending for retry. A successful call with no pending damage skips the
+that overlap a previous position. After a failed callback, its region and the
+regions that are not yet painted stay pending for the next call. A successful call with no pending damage skips the
 callback. Do not update or destroy the UI from its callback. When replacing
 the framebuffer or changing its viewport, paint the full frame at the new
 location and restore the old viewport as needed before resuming partial

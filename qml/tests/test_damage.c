@@ -83,7 +83,7 @@ test_visibility(void)
 		  .transparency = 255, .buttons = 1, .opacity_area = -1,
 		  .drag_target = -1 }
 	};
-	const struct eqml_program program = { nodes, 5, 0, NULL };
+	const struct eqml_program program = { nodes, 5, 0, NULL, NULL, 0 };
 	const struct eqml_scene scene = { .width = WIDTH, .height = HEIGHT,
 	    .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -133,7 +133,7 @@ test_images(void)
 		  .width = 3, .height = 2, .bitmap = &overlay,
 		  .transparency = 127, .opacity_area = -1 }
 	};
-	const struct eqml_program program = { nodes, 3, 0, NULL };
+	const struct eqml_program program = { nodes, 3, 0, NULL, NULL, 0 };
 	const struct eqml_scene scene = { .width = WIDTH, .height = HEIGHT,
 	    .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -226,7 +226,7 @@ test_text_handler_error(void)
 		  .opacity_area = -1 }
 	};
 	static const struct eqml_program program = { nodes, 3, 1,
-	    test_handler_error };
+	    test_handler_error, NULL, 0 };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -255,7 +255,7 @@ test_nested_text_handler(void)
 		  .opacity_area = -1 }
 	};
 	static const struct eqml_program program = { nodes, 3, 2,
-	    test_handler_nested };
+	    test_handler_nested, NULL, 0 };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -281,7 +281,7 @@ test_same_width_text_update(void)
 		  .pixel_size = 14, .text = "21", .text_slot = 0,
 		  .opacity_area = -1 }
 	};
-	static const struct eqml_program program = { nodes, 2, 1, NULL };
+	static const struct eqml_program program = { nodes, 2, 1, NULL, NULL, 0 };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -307,7 +307,7 @@ test_network_lab_clock_update(void)
 		  .pixel_size = 44, .text = "12:34:56", .text_slot = 0,
 		  .opacity_area = -1 }
 	};
-	static const struct eqml_program program = { nodes, 2, 1, NULL };
+	static const struct eqml_program program = { nodes, 2, 1, NULL, NULL, 0 };
 	static const struct eqml_scene scene = { .width = 480, .height = 480,
 	    .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -342,7 +342,7 @@ test_text_damage(void)
 		  .pixel_size = 14, .text = "21", .text_slot = 0,
 		  .opacity_area = -1, .hidden = 1 }
 	};
-	static const struct eqml_program program = { nodes, 5, 1, NULL };
+	static const struct eqml_program program = { nodes, 5, 1, NULL, NULL, 0 };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -358,6 +358,104 @@ test_text_damage(void)
 	/* Both visible shared texts and the moved child count; hidden text does not. */
 	assert(s.region.x == 2 && s.region.y == 10 &&
 	    s.region.width == 54 && s.region.height == 29 && s.rows == 29);
+	eqml_ui_destroy(ui);
+}
+
+/* Small nodes far apart give some small regions, not one large region. */
+#define BIG 480
+#define MOVERS 13
+static uint16_t big_pixels[2][BIG][BIG];
+static unsigned int big_calls, big_fail;
+static size_t big_area;
+
+static int
+big_row(void *cookie, uint16_t y, const uint16_t *pixels, uint16_t width)
+{
+	const struct eqml_region *r = cookie;
+
+	memcpy(&big_pixels[0][y][r->x], pixels, width * sizeof(*pixels));
+	return 0;
+}
+
+static int
+big_full_row(void *cookie, uint16_t y, const uint16_t *pixels, uint16_t width)
+{
+	(void)cookie;
+	memcpy(big_pixels[1][y], pixels, width * sizeof(*pixels));
+	return 0;
+}
+
+static int
+big_present(void *cookie, const struct eqml_scene *frame,
+    const struct eqml_region *region)
+{
+	struct eqml_region copy = *region;
+	uint16_t line[BIG];
+
+	(void)cookie;
+	if (++big_calls == big_fail) {
+		errno = EIO;
+		return -1;
+	}
+	big_area += (size_t)region->width * region->height;
+	return eqml_render_region(frame, NULL, region, line, BIG, big_row, &copy);
+}
+
+static void
+test_region_list(void)
+{
+	struct eqml_node nodes[MOVERS + 1] = {
+		{ .kind = EQML_NODE_RECT, .parent = -1, .width = BIG,
+		  .height = BIG, .color = 0x0841, .opacity_area = -1 }
+	};
+	const struct eqml_program program = { nodes, MOVERS + 1, 0, NULL, NULL, 0 };
+	const struct eqml_scene scene = { .width = BIG, .height = BIG,
+	    .program = &program };
+	struct eqml_ui *ui;
+	uint16_t line[BIG];
+	unsigned int seed = 1, step, i;
+
+	for (i = 1; i <= MOVERS; i++)
+		nodes[i] = (struct eqml_node){ .kind = EQML_NODE_RECT,
+		    .width = (uint16_t)(8 + i * 3), .height = (uint16_t)(50 - i * 2),
+		    .color = (uint16_t)(i * 4999), .transparency = (uint8_t)(i * 15),
+		    .opacity_area = -1 };
+	ui = eqml_ui_create(&scene, NULL, NULL);
+	assert(ui != NULL && eqml_ui_present(ui, big_present, NULL) == 0);
+	assert(big_calls == 1 && big_area == BIG * BIG);
+
+	/* Two corners: their common rectangle would be the full scene. */
+	assert(eqml_ui_set_coordinate(ui, 1, EQML_AXIS_X, 5, 0) == 0);
+	assert(eqml_ui_set_coordinate(ui, 2, EQML_AXIS_X, 450, 0) == 0);
+	assert(eqml_ui_set_coordinate(ui, 2, EQML_AXIS_Y, 440, 0) == 0);
+	big_calls = 0;
+	big_area = 0;
+	assert(eqml_ui_present(ui, big_present, NULL) == 0);
+	assert(big_calls > 1 && big_area < BIG * BIG / 20);
+
+	for (step = 0; step < 400; step++) {
+		for (i = 1; i <= MOVERS; i++) {
+			seed = seed * 1103515245U + 12345U;
+			if ((seed >> 16) % 3 != 0)
+				continue;
+			assert(eqml_ui_set_coordinate(ui, i, (seed >> 20) & 1U ?
+			    EQML_AXIS_X : EQML_AXIS_Y,
+			    (int32_t)((seed >> 8) % 540) - 30, 0) == 0);
+		}
+		/* After a failure, the next call paints all that is left. */
+		big_calls = 0;
+		big_fail = step % 5 == 0 ? 2 : 0;
+		if (eqml_ui_present(ui, big_present, NULL) == -1) {
+			assert(big_fail == 2 && big_calls == 2 && errno == EIO);
+			big_calls = big_fail = 0;
+			assert(eqml_ui_present(ui, big_present, NULL) == 0);
+		}
+		assert(big_calls <= 8);
+		assert(eqml_render(eqml_ui_frame(ui), NULL, line, BIG,
+		    big_full_row, NULL) == 0);
+		assert(memcmp(big_pixels[0], big_pixels[1], sizeof(big_pixels[0])) == 0);
+	}
+	big_fail = 0;
 	eqml_ui_destroy(ui);
 }
 
@@ -380,7 +478,7 @@ main(void)
 		  .pixel_size = 14, .text = "AB", .text_slot = 0,
 		  .opacity_area = -1, .hidden = 1 }
 	};
-	static const struct eqml_program program = { nodes, 6, 1, NULL };
+	static const struct eqml_program program = { nodes, 6, 1, NULL, NULL, 0 };
 	static const struct eqml_scene scene = { .width = WIDTH, .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
 	struct surface s = { .fail_y = -1 };
@@ -440,5 +538,6 @@ main(void)
 	assert(eqml_render_region(eqml_ui_frame(ui), NULL, &bad, line, WIDTH, row, &s) == -1);
 	assert(errno == EINVAL);
 	eqml_ui_destroy(ui);
+	test_region_list();
 	return 0;
 }

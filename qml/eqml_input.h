@@ -42,7 +42,15 @@ enum eqml_signal {
 #define EQML_MODIFIER_SHIFT (1U << 25)
 
 enum eqml_phase { EQML_DOWN, EQML_MOVE, EQML_UP, EQML_CANCEL };
-enum eqml_axis { EQML_AXIS_X, EQML_AXIS_Y };
+enum eqml_axis { EQML_AXIS_X, EQML_AXIS_Y, EQML_AXIS_OPACITY };
+/* The curves of the QML Easing types with the same names. */
+enum eqml_easing {
+	EQML_LINEAR,
+	EQML_IN_QUAD, EQML_OUT_QUAD, EQML_IN_OUT_QUAD,
+	EQML_IN_CUBIC, EQML_OUT_CUBIC, EQML_IN_OUT_CUBIC,
+	EQML_IN_SINE, EQML_OUT_SINE, EQML_IN_OUT_SINE,
+	EQML_IN_BACK, EQML_OUT_BACK, EQML_IN_BOUNCE, EQML_OUT_BOUNCE
+};
 enum eqml_edge { EQML_EDGE_NONE, EQML_EDGE_TOP, EQML_EDGE_BOTTOM };
 enum eqml_node_kind { EQML_NODE_RECT, EQML_NODE_TEXT, EQML_NODE_AREA, EQML_NODE_ITEM, EQML_NODE_IMAGE };
 
@@ -78,12 +86,37 @@ struct eqml_node {
 	const struct eqml_bitmap *bitmap;
 };
 
+/* One step of a track. A pause holds the current value and ignores "to". */
+struct eqml_key {
+	int32_t to;
+	uint32_t duration; /* milliseconds */
+	enum eqml_easing easing;
+	uint8_t pause;
+};
+
+/*
+ * A declared animation that runs from the first tick. It owns its property.
+ * An opacity is 0 through 255. A pass starts at "from", or at the current
+ * value without has_from. Zero loops repeat the keys without an end.
+ */
+struct eqml_track {
+	size_t node;
+	enum eqml_axis axis;
+	int32_t from;
+	uint8_t has_from;
+	uint32_t loops;
+	const struct eqml_key *keys;
+	size_t key_count;
+};
+
 struct eqml_ui;
 struct eqml_program {
 	const struct eqml_node *nodes;
 	size_t node_count, string_count;
 	int (*handler)(struct eqml_ui *, size_t, enum eqml_signal,
 	    const struct eqml_mouse *);
+	const struct eqml_track *tracks;
+	size_t track_count;
 };
 
 /* Immutable compiled input is borrowed for the lifetime of the instance.
@@ -94,9 +127,10 @@ struct eqml_ui *eqml_ui_create(const struct eqml_scene *,
 void eqml_ui_destroy(struct eqml_ui *);
 const struct eqml_scene *eqml_ui_frame(struct eqml_ui *);
 typedef int (*eqml_present_fn)(void *, const struct eqml_scene *, const struct eqml_region *);
-/* Present accumulated scene damage synchronously. The callback borrows the
- * frame and region until it returns and must not update or destroy this UI.
- * Return 0 or -1 with errno. A failure keeps the whole region pending. */
+/* Present accumulated scene damage synchronously, with one callback for each
+ * of at most eight regions. The callback borrows the frame and region until it
+ * returns and must not update or destroy this UI. Return 0 or -1 with errno.
+ * A failure keeps that region and the unpainted ones pending. */
 int eqml_ui_present(struct eqml_ui *, eqml_present_fn, void *);
 int eqml_ui_pointer(struct eqml_ui *, enum eqml_phase, int32_t, int32_t,
     uint32_t, uint32_t, uint64_t);
@@ -105,6 +139,9 @@ int eqml_ui_timeout(const struct eqml_ui *, uint64_t);
 int32_t eqml_ui_coordinate(const struct eqml_ui *, size_t, enum eqml_axis);
 int eqml_ui_set_coordinate(struct eqml_ui *, size_t, enum eqml_axis, int32_t,
     uint32_t);
+/* As eqml_ui_set_coordinate(), with a curve other than EQML_LINEAR. */
+int eqml_ui_animate(struct eqml_ui *, size_t, enum eqml_axis, int32_t,
+    uint32_t, enum eqml_easing);
 /* Replace one image at its compiled dimensions, or restore it with NULL.
  * The UI borrows the descriptor and arrays until replacement or destruction.
  * Call again after updating pixels in place to invalidate their visible area. */

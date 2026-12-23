@@ -189,18 +189,34 @@ text_left(const struct eqml_text *text, const struct text_run *run)
 	return left;
 }
 
-static uint16_t
+/* Exact (value + 127) / 255 for value <= 65535, without a division. */
+static inline unsigned int
+divide255(unsigned int value)
+{
+	value += 128;
+	return (value + (value >> 8)) >> 8;
+}
+
+/*
+ * Blend with the exact rounding of (src * a + dst * (255 - a) + 127) / 255.
+ * Red and blue share a word: each product is below 2^13, and each half has
+ * 16 bits. The sum is also correct modulo 2^32 when src is below dst.
+ */
+static inline uint16_t
 blend565(uint16_t dst, uint16_t src, unsigned int transparency)
 {
-	unsigned int a = 255 - transparency;
-	unsigned int r, g, b;
+	const uint32_t a = 255U - transparency;
+	const uint32_t src_rb = (src & 0x001fU) | (src & 0xf800U) << 5;
+	const uint32_t dst_rb = (dst & 0x001fU) | (dst & 0xf800U) << 5;
+	const uint32_t src_g = (src >> 5) & 63U, dst_g = (dst >> 5) & 63U;
+	uint32_t rb, g;
 
 	if (transparency == 0)
 		return src;
-	r = ((src >> 11) * a + (dst >> 11) * transparency + 127) / 255;
-	g = (((src >> 5) & 63U) * a + ((dst >> 5) & 63U) * transparency + 127) / 255;
-	b = ((src & 31U) * a + (dst & 31U) * transparency + 127) / 255;
-	return (uint16_t)((r << 11) | (g << 5) | b);
+	rb = dst_rb * 255U + (src_rb - dst_rb) * a + 0x00800080U;
+	rb = (rb + ((rb >> 8) & 0x00ff00ffU)) >> 8;
+	g = divide255(dst_g * 255U + (src_g - dst_g) * a);
+	return (uint16_t)((rb & 0x001fU) | (rb >> 5 & 0xf800U) | g << 5);
 }
 
 /* A word holds two pixels; the type can alias the pixel arrays. */
@@ -233,15 +249,71 @@ fill565(uint16_t *pixels, size_t count, uint16_t color)
 		*(uint16_t *)(void *)p = color;
 }
 
+#define NEAR_LIMIT 64
+
+/* The items to look at for each row, in paint order. */
+struct near_items {
+	const struct eqml_item *all; /* all items, or NULL to use the list */
+	const struct eqml_item *list[NEAR_LIMIT];
+	size_t count;
+};
+
+/* List the visible items that touch the region. A long list is not worth it. */
+static void
+find_near_items(const struct eqml_scene *scene, const struct eqml_region *region,
+    struct near_items *near)
+{
+	size_t i;
+
+	near->all = NULL;
+	near->count = 0;
+	for (i = 0; i < scene->item_count; i++) {
+		const struct eqml_item *item = &scene->items[i];
+		int64_t left = region->x, width = region->width, top, height;
+
+		if (item->transparency == 255)
+			continue;
+		if (item->kind == EQML_RECT) {
+			left = item->data.rect.x;
+			width = item->data.rect.width;
+			top = item->data.rect.y;
+			height = item->data.rect.height;
+		} else if (item->kind == EQML_IMAGE) {
+			left = item->data.image.x;
+			width = item->data.image.bitmap->width;
+			top = item->data.image.y;
+			height = item->data.image.bitmap->height;
+		} else {
+			top = text_top(&item->data.text);
+			height = item->data.text.pixel_size;
+		}
+		if (left >= region->x + region->width || left + width <= region->x ||
+		    top >= region->y + region->height || top + height <= region->y)
+			continue;
+		if (near->count == NEAR_LIMIT) {
+			near->all = scene->items;
+			near->count = scene->item_count;
+			return;
+		}
+		near->list[near->count++] = item;
+	}
+}
+
+static inline const struct eqml_item *
+near_item(const struct near_items *near, size_t index)
+{
+	return near->all != NULL ? &near->all[index] : near->list[index];
+}
+
 /* Return the last item that hides all earlier ones on this row, or -1. */
 static ptrdiff_t
-covering_item(const struct eqml_scene *scene, const struct eqml_region *region,
+covering_item(const struct near_items *near, const struct eqml_region *region,
     uint16_t y)
 {
 	size_t i;
 
-	for (i = scene->item_count; i-- > 0;) {
-		const struct eqml_item *item = &scene->items[i];
+	for (i = near->count; i-- > 0;) {
+		const struct eqml_item *item = near_item(near, i);
 		int64_t left, top, width, height;
 
 		if (item->transparency != 0)
@@ -290,12 +362,21 @@ draw_image_row(const struct eqml_region *region, const struct eqml_image *img,
 		memcpy(line, bm->pixels + offset, length * sizeof(*line));
 		return;
 	}
+	if (bm->alpha == NULL) {
+		for (size_t i = 0; i < length; i++)
+			line[i] = blend565(line[i], bm->pixels[offset + i],
+			    transparency);
+		return;
+	}
 	for (size_t i = 0; i < length; i++) {
-		unsigned int opacity = 255U - transparency;
-		if (bm->alpha != NULL)
-			opacity = (opacity * bm->alpha[offset + i] + 127U) / 255U;
-		if (opacity != 0)
-			line[i] = blend565(line[i], bm->pixels[offset + i], 255U - opacity);
+		unsigned int opacity = bm->alpha[offset + i];
+
+		if (opacity == 0)
+			continue;
+		if (transparency != 0)
+			opacity = divide255(opacity * (255U - transparency));
+		line[i] = blend565(line[i], bm->pixels[offset + i],
+		    255U - opacity);
 	}
 }
 
@@ -368,6 +449,7 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
     uint16_t *line, size_t line_pixels, eqml_write_row_fn write_row,
     void *cookie)
 {
+	struct near_items near;
 	uint16_t y;
 
 	if (validate_scene(scene, values, line, line_pixels, write_row) == -1)
@@ -379,15 +461,16 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 	}
 	if (region->width == 0 || region->height == 0)
 		return 0;
+	find_near_items(scene, region, &near);
 	for (y = region->y; y < region->y + region->height; y++) {
-		const ptrdiff_t cover = covering_item(scene, region, y);
+		const ptrdiff_t cover = covering_item(&near, region, y);
 		size_t i;
 
 		if (cover < 0)
 			fill565(line + region->x, region->width,
 			    scene->background);
-		for (i = cover < 0 ? 0 : (size_t)cover; i < scene->item_count; i++) {
-			const struct eqml_item *item = &scene->items[i];
+		for (i = cover < 0 ? 0 : (size_t)cover; i < near.count; i++) {
+			const struct eqml_item *item = near_item(&near, i);
 
 			if (item->kind == EQML_IMAGE) {
 				draw_image_row(region, &item->data.image, y, line, item->transparency);

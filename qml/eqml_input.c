@@ -11,6 +11,8 @@
 #define DRAG_DISTANCE 10
 #define NODE_LIMIT 256
 #define FRAME_MS 16U
+#define DAMAGE_LIMIT 8
+#define DAMAGE_SLACK 2048 /* pixels, about the cost of one more region */
 
 struct placement {
 	const struct eqml_bitmap *bitmap;
@@ -18,6 +20,7 @@ struct placement {
 	int32_t local_x, local_y;
 	int32_t old_text_width;
 	uint8_t transparency, hidden, visible, visiting, ready;
+	uint8_t local_transparency;
 	uint8_t text_changed;
 };
 
@@ -26,13 +29,15 @@ struct animation {
 	int32_t *coordinate;
 	int32_t from, to;
 	uint32_t duration;
+	enum eqml_easing easing;
 	uint64_t start;
 };
 
 struct eqml_ui {
 	const struct eqml_program *program;
 	struct eqml_scene frame;
-	struct eqml_region damage;
+	struct eqml_region damage[DAMAGE_LIMIT];
+	size_t damage_count;
 	struct eqml_item *items;
 	struct placement *places;
 	char (*strings)[EQML_STRING_CAP];
@@ -48,6 +53,8 @@ struct eqml_ui {
 	uint8_t pointer_present, recheck_pointer;
 	uint64_t now;
 	struct animation *animations;
+	uint64_t track_start;
+	uint8_t tracks_started, tracks_done;
 };
 
 static int
@@ -104,7 +111,7 @@ place(struct eqml_ui *ui, size_t index)
 	const struct placement *parent = NULL;
 	int64_t x = p->local_x, y = p->local_y;
 	unsigned int opacity = 255;
-	unsigned int transparency = node->transparency;
+	unsigned int transparency = p->local_transparency;
 
 	if (p->ready)
 		return 0;
@@ -153,10 +160,57 @@ place(struct eqml_ui *ui, size_t index)
 	return 0;
 }
 
+static uint32_t
+region_area(const struct eqml_region *r)
+{
+	return (uint32_t)r->width * r->height;
+}
+
+static struct eqml_region
+region_union(const struct eqml_region *a, const struct eqml_region *b)
+{
+	const int x = a->x < b->x ? a->x : b->x, y = a->y < b->y ? a->y : b->y;
+	const int ar = a->x + a->width, br = b->x + b->width;
+	const int ab = a->y + a->height, bb = b->y + b->height;
+
+	return (struct eqml_region){ (uint16_t)x, (uint16_t)y,
+	    (uint16_t)((ar > br ? ar : br) - x), (uint16_t)((ab > bb ? ab : bb) - y) };
+}
+
+/*
+ * Add a region to the list. Join it with a listed one where that paints few
+ * additional pixels, or with the best one when the list is full.
+ */
+static void
+include_region(struct eqml_ui *ui, struct eqml_region region)
+{
+	for (;;) {
+		size_t i, best = 0;
+		int64_t best_cost = INT64_MAX;
+
+		for (i = 0; i < ui->damage_count; i++) {
+			const struct eqml_region *d = &ui->damage[i];
+			const struct eqml_region both = region_union(d, &region);
+			const int64_t cost = (int64_t)region_area(&both) -
+			    region_area(d) - region_area(&region);
+
+			if (cost < best_cost) {
+				best_cost = cost;
+				best = i;
+			}
+		}
+		if (best_cost > DAMAGE_SLACK && ui->damage_count < DAMAGE_LIMIT) {
+			ui->damage[ui->damage_count++] = region;
+			return;
+		}
+		region = region_union(&ui->damage[best], &region);
+		ui->damage[best] = ui->damage[--ui->damage_count];
+	}
+}
+
 static void
 include_damage(struct eqml_ui *ui, int32_t x, int32_t y, int32_t width, int32_t height)
 {
-	struct eqml_region *d = &ui->damage;
 	int64_t right = (int64_t)x + width, bottom = (int64_t)y + height;
 
 	if (x < 0)
@@ -169,25 +223,16 @@ include_damage(struct eqml_ui *ui, int32_t x, int32_t y, int32_t width, int32_t 
 		bottom = ui->frame.height;
 	if (right <= x || bottom <= y)
 		return;
-	if (d->width != 0) {
-		if (x > d->x)
-			x = d->x;
-		if (y > d->y)
-			y = d->y;
-		if (right < d->x + d->width)
-			right = d->x + d->width;
-		if (bottom < d->y + d->height)
-			bottom = d->y + d->height;
-	}
-	*d = (struct eqml_region){ (uint16_t)x, (uint16_t)y,
-	    (uint16_t)(right - x), (uint16_t)(bottom - y) };
+	include_region(ui, (struct eqml_region){ (uint16_t)x, (uint16_t)y,
+	    (uint16_t)(right - x), (uint16_t)(bottom - y) });
 }
 
 static void
 full_damage(struct eqml_ui *ui)
 {
-	ui->damage = (struct eqml_region){ 0, 0, ui->frame.width,
+	ui->damage[0] = (struct eqml_region){ 0, 0, ui->frame.width,
 		ui->frame.height };
+	ui->damage_count = 1;
 }
 
 static void
@@ -206,7 +251,8 @@ track_placement(struct eqml_ui *ui, const struct eqml_item *old,
 	int32_t x, y, width, height;
 	int text_changed = n->kind == EQML_NODE_TEXT && p->text_changed;
 
-	if (ui->damage.width == ui->frame.width && ui->damage.height == ui->frame.height)
+	if (ui->damage_count == 1 && ui->damage[0].width == ui->frame.width &&
+	    ui->damage[0].height == ui->frame.height)
 		return;
 	if (n->kind == EQML_NODE_TEXT) {
 		x = old->data.text.x;
@@ -296,20 +342,19 @@ int
 eqml_ui_present(struct eqml_ui *ui, eqml_present_fn present, void *cookie)
 {
 	const struct eqml_scene *frame;
-	struct eqml_region pending;
 
 	if (ui == NULL || present == NULL)
 		return invalid();
 	frame = eqml_ui_frame(ui);
 	if (frame == NULL)
 		return -1;
-	if (ui->damage.width == 0)
-		return 0;
-	pending = ui->damage;
-	ui->damage = (struct eqml_region){ 0 };
-	if (present(cookie, frame, &pending) == -1) {
-		include_damage(ui, pending.x, pending.y, pending.width, pending.height);
-		return -1;
+	/* A failed region stays in the list with the ones after it. */
+	while (ui->damage_count != 0) {
+		const struct eqml_region region = ui->damage[ui->damage_count - 1];
+
+		if (present(cookie, frame, &region) == -1)
+			return -1;
+		ui->damage_count--;
 	}
 	return 0;
 }
@@ -341,6 +386,59 @@ eqml_string_copy(char dest[EQML_STRING_CAP], const char *src)
 	return dest == NULL ? invalid() : copy_text(dest, src);
 }
 
+static int
+anchored(const struct eqml_node *n, enum eqml_axis axis)
+{
+	return axis == EQML_AXIS_X ? (n->anchors & EQML_HCENTER) != 0 :
+	    (n->anchors & EQML_VCENTER) != 0 || n->bottom_edge != EQML_EDGE_NONE;
+}
+
+static int
+valid_easing(enum eqml_easing easing)
+{
+	return easing >= EQML_LINEAR && easing <= EQML_OUT_BOUNCE;
+}
+
+/* Each track moves one property that no other track or anchor controls. */
+static int
+valid_tracks(const struct eqml_ui *ui)
+{
+	const struct eqml_program *pg = ui->program;
+	size_t i, j;
+
+	if (pg->track_count > (size_t)NODE_LIMIT * 3 ||
+	    (pg->track_count != 0 && pg->tracks == NULL))
+		return 0;
+	for (i = 0; i < pg->track_count; i++) {
+		const struct eqml_track *t = &pg->tracks[i];
+		const int opacity = t->axis == EQML_AXIS_OPACITY;
+		uint64_t period = 0;
+
+		if (t->node >= pg->node_count || t->keys == NULL ||
+		    t->axis < EQML_AXIS_X || t->axis > EQML_AXIS_OPACITY ||
+		    (opacity ? pg->nodes[t->node].opacity_area != -1 :
+		    anchored(&pg->nodes[t->node], t->axis)) ||
+		    (opacity && t->has_from && (t->from < 0 || t->from > 255)))
+			return 0;
+		for (j = 0; j < i; j++) {
+			if (pg->tracks[j].node == t->node &&
+			    pg->tracks[j].axis == t->axis)
+				return 0;
+		}
+		for (j = 0; j < t->key_count; j++) {
+			const struct eqml_key *k = &t->keys[j];
+
+			if (!valid_easing(k->easing) || (opacity && !k->pause &&
+			    (k->to < 0 || k->to > 255)))
+				return 0;
+			period += k->duration;
+		}
+		if (period == 0)
+			return 0;
+	}
+	return 1;
+}
+
 struct eqml_ui *
 eqml_ui_create(const struct eqml_scene *scene,
     void (*logger)(void *, const char *), void *cookie)
@@ -362,7 +460,7 @@ eqml_ui_create(const struct eqml_scene *scene,
 	ui->frame.width = scene->width;
 	ui->frame.height = scene->height;
 	ui->frame.background = scene->background;
-	ui->damage = (struct eqml_region){ 0, 0, scene->width, scene->height };
+	full_damage(ui);
 	ui->grab = ui->hover = ui->last_click = -1;
 	ui->logger = logger;
 	ui->cookie = cookie;
@@ -395,11 +493,16 @@ eqml_ui_create(const struct eqml_scene *scene,
 		}
 		ui->places[i].bitmap = n->bitmap;
 		ui->places[i].hidden = n->hidden;
+		ui->places[i].local_transparency = n->transparency;
 		ui->places[i].local_x = n->x;
 		ui->places[i].local_y = n->y;
 		if (n->kind == EQML_NODE_TEXT && n->text != NULL &&
 		    copy_text(n->text_slot < 0 ? NULL : ui->strings[n->text_slot], n->text) == -1)
 			goto fail;
+	}
+	if (!valid_tracks(ui)) {
+		errno = EINVAL;
+		goto fail;
 	}
 	if (eqml_ui_frame(ui) == NULL)
 		goto fail;
@@ -440,13 +543,6 @@ valid_coordinate(const struct eqml_ui *ui, size_t node, enum eqml_axis axis)
 {
 	return ui != NULL && node < ui->program->node_count &&
 	    (axis == EQML_AXIS_X || axis == EQML_AXIS_Y);
-}
-
-static int
-anchored(const struct eqml_node *n, enum eqml_axis axis)
-{
-	return axis == EQML_AXIS_X ? (n->anchors & EQML_HCENTER) != 0 :
-	    (n->anchors & EQML_VCENTER) != 0 || n->bottom_edge != EQML_EDGE_NONE;
 }
 
 int32_t
@@ -492,11 +588,25 @@ int
 eqml_ui_set_coordinate(struct eqml_ui *ui, size_t node, enum eqml_axis axis,
     int32_t target, uint32_t duration)
 {
+	return eqml_ui_animate(ui, node, axis, target, duration, EQML_LINEAR);
+}
+
+int
+eqml_ui_animate(struct eqml_ui *ui, size_t node, enum eqml_axis axis,
+    int32_t target, uint32_t duration, enum eqml_easing easing)
+{
 	struct animation **link, *a;
 	int32_t *coordinate;
+	size_t i;
 
-	if (!valid_coordinate(ui, node, axis) || anchored(&ui->program->nodes[node], axis))
+	if (!valid_coordinate(ui, node, axis) || !valid_easing(easing) ||
+	    anchored(&ui->program->nodes[node], axis))
 		return invalid();
+	for (i = 0; i < ui->program->track_count; i++) {
+		if (ui->program->tracks[i].node == node &&
+		    ui->program->tracks[i].axis == axis)
+			return invalid();
+	}
 	coordinate = axis == EQML_AXIS_X ? &ui->places[node].local_x : &ui->places[node].local_y;
 	link = animation_for(ui, coordinate);
 	a = *link;
@@ -523,6 +633,7 @@ eqml_ui_set_coordinate(struct eqml_ui *ui, size_t node, enum eqml_axis axis,
 	a->to = target;
 	a->start = ui->now;
 	a->duration = duration;
+	a->easing = easing;
 	return 0;
 }
 
@@ -795,6 +906,16 @@ eqml_ui_timeout(const struct eqml_ui *ui, uint64_t now)
 	if (now < ui->now)
 		now = ui->now;
 	timeout = hold_timeout(ui, now);
+	if (ui->program->track_count != 0 && !ui->tracks_done) {
+		if (!ui->tracks_started)
+			return 0;
+		sampled = ui->now - ui->track_start;
+		next = sampled - sampled % FRAME_MS + FRAME_MS;
+		elapsed = now - ui->track_start;
+		delay = elapsed < next ? (int)(next - elapsed) : 0;
+		if (timeout < 0 || delay < timeout)
+			timeout = delay;
+	}
 	for (a = ui->animations; a != NULL; a = a->next) {
 		sampled = ui->now - a->start;
 		next = sampled - sampled % FRAME_MS + FRAME_MS;
@@ -808,11 +929,195 @@ eqml_ui_timeout(const struct eqml_ui *ui, uint64_t now)
 	return timeout;
 }
 
+/* Curves map 0..ONE to 0..ONE. The Back curves go outside of this range. */
+#define ONE 65536
+
+static int32_t
+quarter_sine(int32_t t)
+{
+	static const uint32_t table[33] = {
+		0, 3216, 6424, 9616, 12785, 15924, 19024, 22078, 25080, 28020,
+		30893, 33692, 36410, 39040, 41576, 44011, 46341, 48559, 50660,
+		52639, 54491, 56212, 57798, 59244, 60547, 61705, 62714, 63572,
+		64277, 64827, 65220, 65457, 65536
+	};
+	const int32_t i = t >> 11, part = t & 2047;
+
+	if (i >= 32)
+		return ONE;
+	return (int32_t)table[i] +
+	    (((int32_t)table[i + 1] - (int32_t)table[i]) * part >> 11);
+}
+
+static int32_t
+multiply(int32_t a, int32_t b)
+{
+	return (int32_t)(((int64_t)a * b + ONE / 2) / ONE);
+}
+
+static int32_t
+out_bounce(int32_t t)
+{
+	/* 7.5625 t^2 in four arcs, with the constants of Easing.OutBounce. */
+	static const struct { int32_t end, middle, base; } arcs[4] = {
+		{ 23831, 0, 0 }, { 47663, 35747, 49152 },
+		{ 59578, 53620, 61440 }, { ONE + 1, 62557, 64512 }
+	};
+	size_t i = 0;
+
+	while (t >= arcs[i].end)
+		i++;
+	t -= arcs[i].middle;
+	return (int32_t)((int64_t)t * t * 121 / 16 / ONE) + arcs[i].base;
+}
+
+static int32_t
+ease(enum eqml_easing easing, int32_t t)
+{
+	const int32_t back = 111514; /* 1.70158, an overshoot of 10 % */
+	const int32_t u = ONE - t;
+
+	switch (easing) {
+	case EQML_LINEAR:
+		break;
+	case EQML_IN_QUAD:
+		return multiply(t, t);
+	case EQML_OUT_QUAD:
+		return ONE - multiply(u, u);
+	case EQML_IN_OUT_QUAD:
+		return t < ONE / 2 ? 2 * multiply(t, t) :
+		    ONE - 2 * multiply(u, u);
+	case EQML_IN_CUBIC:
+		return multiply(multiply(t, t), t);
+	case EQML_OUT_CUBIC:
+		return ONE - multiply(multiply(u, u), u);
+	case EQML_IN_OUT_CUBIC:
+		return t < ONE / 2 ? 4 * multiply(multiply(t, t), t) :
+		    ONE - 4 * multiply(multiply(u, u), u);
+	case EQML_IN_SINE:
+		return ONE - quarter_sine(u);
+	case EQML_OUT_SINE:
+		return quarter_sine(t);
+	case EQML_IN_OUT_SINE:
+		return t < ONE / 2 ? (ONE - quarter_sine(ONE - 2 * t)) / 2 :
+		    (ONE + quarter_sine(2 * t - ONE)) / 2;
+	case EQML_IN_BACK:
+		return multiply(multiply(t, t), multiply(back + ONE, t) - back);
+	case EQML_OUT_BACK:
+		return ONE -
+		    multiply(multiply(u, u), multiply(back + ONE, u) - back);
+	case EQML_IN_BOUNCE:
+		return ONE - out_bounce(u);
+	case EQML_OUT_BOUNCE:
+		return out_bounce(t);
+	}
+	return t;
+}
+
+/* The value after "elapsed" of "duration", for elapsed < duration. */
+static int32_t
+interpolate(int32_t from, int32_t to, uint32_t elapsed, uint32_t duration,
+    enum eqml_easing easing)
+{
+	int64_t sum, half;
+
+	if (easing == EQML_LINEAR) {
+		/* The weighted sum and rounding fit int64_t for all int32
+		 * coordinates and uint32 durations. */
+		sum = ((int64_t)duration - elapsed) * from + (int64_t)elapsed * to;
+		half = duration / 2U;
+		return (int32_t)((sum + (sum < 0 ? -half : half)) / duration);
+	}
+	sum = ((int64_t)to - from) *
+	    ease(easing, (int32_t)((uint64_t)elapsed * ONE / duration));
+	half = ONE / 2;
+	return narrow(from + (sum + (sum < 0 ? -half : half)) / ONE);
+}
+
+/* The value of a track at a time since its start. */
+static int32_t
+track_value(const struct eqml_ui *ui, const struct eqml_track *t,
+    uint64_t elapsed, int *active)
+{
+	const struct eqml_node *n = &ui->program->nodes[t->node];
+	int32_t value, last;
+	uint64_t period = 0, pass;
+	size_t i;
+
+	if (t->has_from)
+		value = t->from;
+	else if (t->axis == EQML_AXIS_OPACITY)
+		value = 255 - n->transparency;
+	else
+		value = t->axis == EQML_AXIS_X ? n->x : n->y;
+	last = value;
+	for (i = 0; i < t->key_count; i++) {
+		period += t->keys[i].duration;
+		if (!t->keys[i].pause)
+			last = t->keys[i].to;
+	}
+	pass = elapsed / period;
+	if (t->loops != 0 && pass >= t->loops)
+		return last;
+	*active = 1;
+	if (pass != 0 && !t->has_from)
+		value = last;
+	elapsed -= pass * period;
+	for (i = 0; elapsed >= t->keys[i].duration; i++) {
+		elapsed -= t->keys[i].duration;
+		if (!t->keys[i].pause)
+			value = t->keys[i].to;
+	}
+	if (t->keys[i].pause)
+		return value;
+	return interpolate(value, t->keys[i].to, (uint32_t)elapsed,
+	    t->keys[i].duration, t->keys[i].easing);
+}
+
+static int
+advance_tracks(struct eqml_ui *ui)
+{
+	size_t i;
+	int changed = 0, active = 0;
+
+	if (ui->program->track_count == 0 || ui->tracks_done)
+		return 0;
+	if (!ui->tracks_started) {
+		ui->tracks_started = 1;
+		ui->track_start = ui->now;
+	}
+	for (i = 0; i < ui->program->track_count; i++) {
+		const struct eqml_track *t = &ui->program->tracks[i];
+		struct placement *p = &ui->places[t->node];
+		int32_t value = track_value(ui, t, ui->now - ui->track_start,
+		    &active);
+
+		if (t->axis == EQML_AXIS_OPACITY) {
+			/* The Back curves can leave the range of an opacity. */
+			value = 255 - (value < 0 ? 0 : value > 255 ? 255 : value);
+			if (value != p->local_transparency) {
+				p->local_transparency = (uint8_t)value;
+				changed = 1;
+			}
+		} else {
+			int32_t *coordinate = t->axis == EQML_AXIS_X ?
+			    &p->local_x : &p->local_y;
+
+			if (value != *coordinate) {
+				*coordinate = value;
+				changed = 1;
+			}
+		}
+	}
+	ui->tracks_done = !active;
+	return changed;
+}
+
 static int
 advance_animations(struct eqml_ui *ui)
 {
 	struct animation **link = &ui->animations, *a;
-	int changed = 0;
+	int changed = advance_tracks(ui);
 
 	while ((a = *link) != NULL) {
 		uint64_t elapsed = ui->now - a->start;
@@ -821,13 +1126,8 @@ advance_animations(struct eqml_ui *ui)
 		if (elapsed >= a->duration) {
 			value = a->to;
 		} else {
-			int64_t t = (int64_t)elapsed;
-			int64_t sum = (a->duration - t) * a->from + t * a->to;
-			int64_t half = a->duration / 2U;
-
-			/* The weighted sum and rounding fit int64_t for all int32
-			 * coordinates and uint32 durations. */
-			value = (int32_t)((sum + (sum < 0 ? -half : half)) / a->duration);
+			value = interpolate(a->from, a->to, (uint32_t)elapsed,
+			    a->duration, a->easing);
 		}
 		if (value != *a->coordinate) {
 			*a->coordinate = value;

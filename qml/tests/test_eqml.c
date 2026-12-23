@@ -375,7 +375,7 @@ capture_part(void *cookie, uint16_t y, const uint16_t *pixels, uint16_t width)
 static void
 test_random_layers(void)
 {
-	enum { ITEMS = 5, IMAGE_W = 40, IMAGE_H = 30 };
+	enum { ITEMS = 90, IMAGE_W = 40, IMAGE_H = 30 };
 	static uint16_t pixels[IMAGE_W * IMAGE_H];
 	static uint8_t alpha[IMAGE_W * IMAGE_H];
 	struct eqml_bitmap bitmaps[2];
@@ -403,7 +403,8 @@ test_random_layers(void)
 
 		/* One call per statement keeps the sequence the same everywhere. */
 		scene.background = (uint16_t)next_random(65536);
-		scene.item_count = next_random(ITEMS + 1);
+		/* Many items also use the path without a list. */
+		scene.item_count = next_random(round % 8 == 0 ? ITEMS + 1 : 6);
 		region.x = (uint16_t)next_random(WIDTH);
 		region.y = (uint16_t)next_random(HEIGHT);
 		region.width = (uint16_t)(1 + next_random(WIDTH - region.x));
