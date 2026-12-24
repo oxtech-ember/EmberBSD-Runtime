@@ -188,7 +188,7 @@ eqml_wsmouse_open(struct eqml_wsmouse *mouse, const char *device)
 
 	if (mouse == NULL || device == NULL || mouse->fd != -1)
 		return invalid();
-	fd = open(device, O_RDONLY | O_NONBLOCK);
+	fd = open(device, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 	if (fd == -1)
 		return -1;
 	if (ioctl(fd, WSMOUSEIO_SETVERSION, &version) == -1) {
