@@ -94,6 +94,14 @@ next successful replacement or destruction. Calling the setter after editing
 pixels in place redraws the visible bounds. Passing NULL restores the compiled
 image. Asset decoding belongs to the host compiler.
 
+An image with at most 256 colors can be packed (`--pack-images` of the SDK
+compiler). Each row is a sequence of runs of palette indexes, thus the renderer
+reads a row without memory for the full image, and
+`eqml_wsdisplay_accelerate()` unpacks into the memory of the pixel processor.
+Use this if the program must be small. If the CPU draws, a packed image takes
+more time than a plain one. Alpha is not packed. `eqml_bitmap_read()` reads
+pixels of both types; `pixels` is NULL in a packed one.
+
 ## Interactive scenes
 
 The compiler emits parent-first node descriptors and C callbacks for the

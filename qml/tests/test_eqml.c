@@ -392,6 +392,7 @@ compose_reference(uint16_t *screen, const struct eqml_draw *draws, size_t count)
 			for (x = 0; x < d->width; x++) {
 				uint16_t *to = &screen[(d->y + y) * WIDTH +
 				    d->x + x];
+				uint16_t from;
 				size_t at;
 
 				if (d->kind == EQML_FILL) {
@@ -400,15 +401,84 @@ compose_reference(uint16_t *screen, const struct eqml_draw *draws, size_t count)
 				}
 				at = (size_t)(d->source_y + y) *
 				    d->bitmap->width + d->source_x + x;
+				eqml_bitmap_read(d->bitmap,
+				    (uint16_t)(d->source_y + y),
+				    (uint16_t)(d->source_x + x), 1, &from);
 				if (d->kind == EQML_COPY)
-					*to = d->bitmap->pixels[at];
+					*to = from;
 				else
 					*to = blend_reference(*to,
-					    d->bitmap->pixels[at], 255U -
+					    from, 255U -
 					    (d->opacity * d->bitmap->alpha[at] +
 					    127U) / 255U);
 			}
 		}
+	}
+}
+
+/* Pack an image, also with groups that a good compiler would not use. */
+static void
+pack(struct eqml_bitmap *bm, const uint8_t *indexes, uint8_t *packed,
+    uint32_t *rows, const uint16_t *palette)
+{
+	const size_t width = bm->width;
+	size_t size = 0;
+
+	for (size_t y = 0; y < bm->height; y++) {
+		const uint8_t *row = indexes + y * width;
+
+		rows[y] = (uint32_t)size;
+		for (size_t x = 0; x < width;) {
+			size_t n = 1;
+
+			while (x + n < width && row[x + n] == row[x] && n < 129)
+				n++;
+			if (n > 1) {
+				packed[size++] = (uint8_t)(n + 126);
+				packed[size++] = row[x];
+			} else {
+				n = 1 + next_random(4);
+				if (n > width - x)
+					n = width - x;
+				packed[size++] = (uint8_t)(n - 1);
+				memcpy(packed + size, row + x, n);
+				size += n;
+			}
+			x += n;
+		}
+	}
+	bm->pixels = NULL;
+	bm->packed = packed;
+	bm->packed_size = size;
+	bm->rows = rows;
+	bm->palette = palette;
+}
+
+/* Damaged data must not cause an access outside the arrays. */
+static void
+test_damaged_pack(void)
+{
+	const uint16_t palette[256] = { 1, 2, 3 };
+	struct eqml_bitmap bm = { .width = 300, .height = 1,
+	    .pixel_count = 300, .palette = palette };
+
+	assert(!eqml_bitmap_valid(&bm));
+	for (unsigned int i = 0; i < 20000; i++) {
+		const size_t size = 1 + next_random(8);
+		uint8_t *packed = malloc(size);
+		uint32_t rows = next_random(12);
+		uint16_t *to = malloc(100 * sizeof(*to));
+
+		assert(packed != NULL && to != NULL);
+		for (size_t j = 0; j < size; j++)
+			packed[j] = (uint8_t)next_random(256);
+		bm.packed = packed;
+		bm.packed_size = size;
+		bm.rows = &rows;
+		assert(eqml_bitmap_valid(&bm));
+		eqml_bitmap_read(&bm, 0, (uint16_t)next_random(201), 100, to);
+		free(packed);
+		free(to);
 	}
 }
 
@@ -419,19 +489,31 @@ test_random_layers(void)
 	enum { ITEMS = 90, IMAGE_W = 40, IMAGE_H = 30 };
 	static uint16_t pixels[IMAGE_W * IMAGE_H];
 	static uint8_t alpha[IMAGE_W * IMAGE_H];
-	struct eqml_bitmap bitmaps[2];
+	static uint8_t indexes[IMAGE_W * IMAGE_H], packed[2 * IMAGE_W * IMAGE_H];
+	static uint16_t palette[256];
+	static uint32_t rows[IMAGE_H];
+	struct eqml_bitmap bitmaps[4];
 	unsigned int round, composed = 0;
 	size_t i;
 
+	for (i = 0; i < 256; i++)
+		palette[i] = (uint16_t)next_random(65536);
 	for (i = 0; i < IMAGE_W * IMAGE_H; i++) {
-		pixels[i] = (uint16_t)next_random(65536);
+		indexes[i] = i != 0 && next_random(3) != 0 ? indexes[i - 1] :
+		    (uint8_t)next_random(256);
+		pixels[i] = palette[indexes[i]];
 		alpha[i] = (uint8_t)next_random(256);
 	}
-	bitmaps[0] = (struct eqml_bitmap){ IMAGE_W, IMAGE_H, pixels,
-	    IMAGE_W * IMAGE_H, NULL, 0 };
+	bitmaps[0] = (struct eqml_bitmap){ .width = IMAGE_W, .height = IMAGE_H,
+	    .pixels = pixels, .pixel_count = IMAGE_W * IMAGE_H };
 	bitmaps[1] = bitmaps[0];
 	bitmaps[1].alpha = alpha;
 	bitmaps[1].alpha_count = IMAGE_W * IMAGE_H;
+	bitmaps[2] = bitmaps[0];
+	pack(&bitmaps[2], indexes, packed, rows, palette);
+	bitmaps[3] = bitmaps[2];
+	bitmaps[3].alpha = alpha;
+	bitmaps[3].alpha_count = IMAGE_W * IMAGE_H;
 	for (round = 0; round < 4000; round++) {
 		struct eqml_item items[ITEMS];
 		struct eqml_region region;
@@ -460,7 +542,7 @@ test_random_layers(void)
 				items[i].kind = EQML_IMAGE;
 				image->x = (int32_t)next_random(WIDTH) - 20;
 				image->y = (int32_t)next_random(HEIGHT) - 15;
-				image->bitmap = &bitmaps[next_random(2)];
+				image->bitmap = &bitmaps[next_random(4)];
 			} else {
 				struct eqml_rect *rect = &items[i].data.rect;
 
@@ -551,8 +633,10 @@ test_compose_limits(void)
 {
 	static const uint16_t pixels[4];
 	static const uint8_t alpha[4];
-	const struct eqml_bitmap opaque = { 2, 2, pixels, 4, NULL, 0 };
-	const struct eqml_bitmap clear = { 2, 2, pixels, 4, alpha, 4 };
+	const struct eqml_bitmap opaque = { .width = 2, .height = 2,
+	    .pixels = pixels, .pixel_count = 4 };
+	const struct eqml_bitmap clear = { .width = 2, .height = 2,
+	    .pixels = pixels, .pixel_count = 4, .alpha = alpha, .alpha_count = 4 };
 	struct eqml_item items[2] = {
 		{ .kind = EQML_IMAGE, .data.image = { 0, 0, &clear } },
 		{ .kind = EQML_IMAGE, .data.image = { 1, 1, &clear } }
@@ -678,8 +762,9 @@ main(void)
 	test_text_center_uses_parent_extent();
 	test_unknown_item_kind();
 	test_random_layers();
+	test_damaged_pack();
 	test_compose_limits();
 	test_random_text();
-	puts("eqml renderer: 10 tests passed");
+	puts("eqml renderer: 11 tests passed");
 	return 0;
 }

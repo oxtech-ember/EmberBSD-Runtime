@@ -55,7 +55,7 @@ eqml_wsdisplay_open(struct eqml_wsdisplay *display, const char *device,
 	}
 	memset(display, 0, sizeof(*display));
 	display->fd = -1;
-	display->fd = open(device, O_RDWR);
+	display->fd = open(device, O_RDWR | O_CLOEXEC);
 	if (display->fd == -1)
 		return -1;
 	if (ioctl(display->fd, WSDISPLAYIO_GINFO, &info) == -1 ||
@@ -188,21 +188,34 @@ find_picture(const struct eqml_surface *s, const struct eqml_bitmap *bitmap)
 static void
 upload(uint8_t *to, const struct eqml_bitmap *bitmap)
 {
-	uint32_t *argb = (uint32_t *)(void *)to;
-	size_t i;
+	const uint16_t width = bitmap->width;
 
-	if (bitmap->alpha == NULL) {
-		memcpy(to, bitmap->pixels,
-		    bitmap->pixel_count * sizeof(*bitmap->pixels));
-		return;
-	}
-	for (i = 0; i < bitmap->pixel_count; i++) {
-		const uint32_t p = bitmap->pixels[i];
-		const uint32_t r = p >> 11, g = p >> 5 & 63U, b = p & 31U;
+	for (uint16_t y = 0; y < bitmap->height; y++) {
+		const size_t start = (size_t)y * width;
 
-		argb[i] = (uint32_t)bitmap->alpha[i] << 24 |
-		    (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 |
-		    (b << 3 | b >> 2);
+		if (bitmap->alpha == NULL) {
+			eqml_bitmap_read(bitmap, y, 0, width,
+			    (uint16_t *)(void *)to + start);
+			continue;
+		}
+		for (uint16_t x = 0; x < width;) {
+			uint32_t *argb = (uint32_t *)(void *)to + start + x;
+			const uint8_t *alpha = bitmap->alpha + start + x;
+			uint16_t part[256];
+			const uint16_t n = width - x < 256 ?
+			    (uint16_t)(width - x) : 256;
+
+			eqml_bitmap_read(bitmap, y, x, n, part);
+			for (size_t i = 0; i < n; i++) {
+				const uint32_t p = part[i], r = p >> 11;
+				const uint32_t g = p >> 5 & 63U, b = p & 31U;
+
+				argb[i] = (uint32_t)alpha[i] << 24 |
+				    (r << 3 | r >> 2) << 16 |
+				    (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+			}
+			x = (uint16_t)(x + n);
+		}
 	}
 }
 

@@ -48,13 +48,22 @@ struct eqml_rect {
 };
 
 /* Packed, row-major RGB565 and optional straight (0..255) alpha.
- * Counts describe the backing arrays in elements. The scene borrows both. */
+ * Counts describe the backing arrays in elements. The scene borrows both.
+ *
+ * An image with at most 256 colors can be packed instead: then pixels is NULL.
+ * rows has the offset of each row in packed, and equal rows can share one. A
+ * byte c below 128 comes before c + 1 palette indexes, and another one before
+ * a single index for c - 126 equal pixels. palette has 256 colors. */
 struct eqml_bitmap {
 	uint16_t width, height;
 	const uint16_t *pixels;
 	size_t pixel_count;
 	const uint8_t *alpha;
 	size_t alpha_count;
+	const uint8_t *packed;
+	size_t packed_size;
+	const uint32_t *rows;
+	const uint16_t *palette;
 };
 
 struct eqml_image {
@@ -78,13 +87,20 @@ eqml_bitmap_valid(const struct eqml_bitmap *bm)
 {
 	size_t count;
 
-	if (bm == NULL || bm->width == 0 || bm->height == 0 || bm->pixels == NULL)
+	if (bm == NULL || bm->width == 0 || bm->height == 0 ||
+	    (bm->pixels == NULL && (bm->packed == NULL || bm->rows == NULL ||
+	    bm->palette == NULL)))
 		return 0;
 	count = (size_t)bm->width * bm->height;
 	return count <= SIZE_MAX / sizeof(*bm->pixels) &&
 	    bm->pixel_count == count &&
 	    bm->alpha_count == (bm->alpha == NULL ? 0 : count);
 }
+
+/* Read count pixels of a row, from the first one. The part must be in the
+ * image. Damaged packed data gives wrong colors, but no access outside it. */
+void eqml_bitmap_read(const struct eqml_bitmap *, uint16_t row, uint16_t first,
+    uint16_t count, uint16_t *);
 
 struct eqml_program;
 struct eqml_region { uint16_t x, y, width, height; };

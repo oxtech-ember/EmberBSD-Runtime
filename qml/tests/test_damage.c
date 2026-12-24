@@ -122,8 +122,10 @@ test_images(void)
 {
 	const uint16_t colors[] = {0x001f, 0xf800, 0xffff, 0x07e0, 0xffff, 0x001f};
 	const uint8_t alpha[] = {255, 0, 128, 0, 255, 255};
-	const struct eqml_bitmap opaque = {3, 2, colors, 6, NULL, 0};
-	const struct eqml_bitmap overlay = {3, 2, colors, 6, alpha, 6};
+	const struct eqml_bitmap opaque = { .width = 3, .height = 2,
+	    .pixels = colors, .pixel_count = 6 };
+	const struct eqml_bitmap overlay = { .width = 3, .height = 2,
+	    .pixels = colors, .pixel_count = 6, .alpha = alpha, .alpha_count = 6 };
 	struct eqml_node nodes[] = {
 		{ .kind = EQML_NODE_ITEM, .parent = -1, .width = WIDTH,
 		  .height = HEIGHT, .opacity_area = -1 },
@@ -152,7 +154,8 @@ test_images(void)
 	assert(eqml_ui_set_visible(ui, 2, 0) == 0);
 	check(ui, &s);
 	assert(s.region.x == 5 && s.region.width == 3 && s.pixels[2][6] == 0);
-	const struct eqml_bitmap wrong = { 2, 3, colors, 6, NULL, 0 };
+	const struct eqml_bitmap wrong = { .width = 2, .height = 3,
+	    .pixels = colors, .pixel_count = 6 };
 	unsigned int calls = s.calls;
 	assert(eqml_ui_set_bitmap(ui, 0, &overlay) == -1 && errno == EINVAL);
 	assert(eqml_ui_set_bitmap(ui, 1, &wrong) == -1 && errno == EINVAL);
@@ -164,7 +167,8 @@ test_images(void)
 	assert(s.region.x == WIDTH - 2 && s.region.width == 2 && s.rows == 2);
 	assert(s.pixels[0][WIDTH - 1] == 0);
 	uint16_t editable[] = { 0, 1, 2, 3, 4, 5 };
-	const struct eqml_bitmap live = { 3, 2, editable, 6, NULL, 0 };
+	const struct eqml_bitmap live = { .width = 3, .height = 2,
+	    .pixels = editable, .pixel_count = 6 };
 	struct eqml_ui *second = eqml_ui_create(&scene, NULL, NULL);
 	assert(second != NULL);
 	assert(eqml_ui_set_bitmap(ui, 1, &live) == 0);

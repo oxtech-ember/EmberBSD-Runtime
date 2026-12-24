@@ -338,6 +338,91 @@ covering_item(const struct near_items *near, const struct eqml_region *region,
 	return -1;
 }
 
+/* The rest of a packed row. */
+struct packed_row {
+	const uint8_t *at, *end;
+	size_t left;	/* pixels in the current group */
+	int equal;	/* they all have the index at "at" */
+};
+
+static struct packed_row
+open_row(const struct eqml_bitmap *bm, size_t row)
+{
+	const size_t offset = bm->rows[row];
+
+	return (struct packed_row){ .at = bm->packed +
+	    (offset < bm->packed_size ? offset : bm->packed_size),
+	    .end = bm->packed + bm->packed_size };
+}
+
+/* Read count pixels, or skip them if to is NULL. */
+static void
+read_row(struct packed_row *r, const uint16_t *palette, uint16_t *to,
+    size_t count)
+{
+	while (count != 0) {
+		size_t n;
+
+		if (r->left == 0) {
+			const unsigned int c = r->at < r->end ? *r->at++ : 127;
+
+			r->equal = c >= 128;
+			r->left = r->equal ? c - 126 : c + 1;
+			/* The data ends too early: repeat a color. */
+			if ((size_t)(r->end - r->at) < (r->equal ? 1 : r->left)) {
+				if (to != NULL)
+					fill565(to, count, palette[0]);
+				r->at = r->end;
+				r->left = 0;
+				return;
+			}
+		}
+		n = r->left < count ? r->left : count;
+		if (to != NULL && r->equal)
+			fill565(to, n, palette[*r->at]);
+		else if (to != NULL)
+			for (size_t i = 0; i < n; i++)
+				to[i] = palette[r->at[i]];
+		if (to != NULL)
+			to += n;
+		r->left -= n;
+		r->at += !r->equal ? n : r->left == 0;
+		count -= n;
+	}
+}
+
+void
+eqml_bitmap_read(const struct eqml_bitmap *bm, uint16_t row, uint16_t first,
+    uint16_t count, uint16_t *to)
+{
+	struct packed_row r;
+
+	if (bm->pixels != NULL) {
+		memcpy(to, bm->pixels + (size_t)row * bm->width + first,
+		    count * sizeof(*to));
+		return;
+	}
+	r = open_row(bm, row);
+	read_row(&r, bm->palette, NULL, first);
+	read_row(&r, bm->palette, to, count);
+}
+
+/* Draw pixels with the opacity of the image and of each pixel. */
+static void
+blend_pixels(uint16_t *line, const uint16_t *pixels, const uint8_t *alpha,
+    size_t length, uint8_t transparency)
+{
+	for (size_t i = 0; i < length; i++) {
+		unsigned int opacity = alpha == NULL ? 255U : alpha[i];
+
+		if (opacity == 0)
+			continue;
+		if (transparency != 0)
+			opacity = divide255(opacity * (255U - transparency));
+		line[i] = blend565(line[i], pixels[i], 255U - opacity);
+	}
+}
+
 static void
 draw_image_row(const struct eqml_region *region, const struct eqml_image *img,
     uint16_t y, uint16_t *line, uint8_t transparency)
@@ -359,24 +444,28 @@ draw_image_row(const struct eqml_region *region, const struct eqml_image *img,
 	length = (size_t)(right - left);
 	line += (size_t)left;
 	if (bm->alpha == NULL && transparency == 0) {
-		memcpy(line, bm->pixels + offset, length * sizeof(*line));
+		eqml_bitmap_read(bm, (uint16_t)row, (uint16_t)(left - img->x),
+		    (uint16_t)length, line);
 		return;
 	}
-	if (bm->alpha == NULL) {
-		for (size_t i = 0; i < length; i++)
-			line[i] = blend565(line[i], bm->pixels[offset + i],
-			    transparency);
+	if (bm->pixels != NULL) {
+		blend_pixels(line, bm->pixels + offset, bm->alpha == NULL ? NULL :
+		    bm->alpha + offset, length, transparency);
 		return;
 	}
-	for (size_t i = 0; i < length; i++) {
-		unsigned int opacity = bm->alpha[offset + i];
+	{
+		struct packed_row r = open_row(bm, (size_t)row);
 
-		if (opacity == 0)
-			continue;
-		if (transparency != 0)
-			opacity = divide255(opacity * (255U - transparency));
-		line[i] = blend565(line[i], bm->pixels[offset + i],
-		    255U - opacity);
+		read_row(&r, bm->palette, NULL, (size_t)(left - img->x));
+		for (size_t i = 0; i < length;) {
+			uint16_t part[64];
+			const size_t n = length - i < 64 ? length - i : 64;
+
+			read_row(&r, bm->palette, part, n);
+			blend_pixels(line + i, part, bm->alpha == NULL ? NULL :
+			    bm->alpha + offset + i, n, transparency);
+			i += n;
+		}
 	}
 }
 
