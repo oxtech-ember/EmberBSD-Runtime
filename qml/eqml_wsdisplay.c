@@ -129,18 +129,35 @@ draw_with_cpu(struct eqml_wsdisplay *display, const struct prepared *p)
 
 #ifdef WSDISPLAYIO_COMPOSE
 
+/* The program asks the kernel, so older headers can build it. */
+#ifndef WSCOMPOSE_MASK
+#define WSCOMPOSE_BLEND_RGB565 4
+#define WSCOMPOSE_MASK 5
+#endif
+
 #define MAX_REGIONS 8
 #define MAX_DRAWS 32
 #define MAX_PIECES 16
+#define MAX_TEXTS 32
+#define SOLID_ROWS 64	/* a higher rectangle needs more operations */
+#define TEXT_ROWS 128
 
 struct picture {
 	const struct eqml_bitmap *bitmap;
 	size_t offset;
 };
 
-/* Memory that the pixel processor can read. The back picture is first, and the
- * images follow it: RGB565 if they are opaque, or ARGB8888. The memory has
- * pieces, and each picture is fully in one of them. */
+/* The mask of a text that the program drew before. */
+struct drawn_text {
+	uint64_t key;
+	size_t width, height, offset;
+};
+
+/* Memory that the pixel processor can read. The back picture is first. If the
+ * scene has rectangles, some rows of a mask that is all opaque follow it, and
+ * if it has texts, memory for their masks. Then come the images: RGB565 if they
+ * are opaque, or ARGB8888. The memory has pieces, and each picture is fully in
+ * one of them. */
 struct eqml_surface {
 	uint8_t *map;
 	size_t size;
@@ -149,6 +166,11 @@ struct eqml_surface {
 	size_t prepared_count;
 	struct wsdisplayio_compose_op ops[WSCOMPOSE_MAX_OPS];
 	uint32_t op_count;
+	int can_paint; /* the kernel knows the operations with a color */
+	size_t solid, texts; /* offsets, or SIZE_MAX */
+	size_t text_size, text_used;
+	struct drawn_text drawn[MAX_TEXTS];
+	size_t drawn_count;
 	size_t picture_count;
 	struct picture pictures[];
 };
@@ -240,6 +262,33 @@ take_room(size_t *used, size_t bytes, size_t piece)
 	return SIZE_MAX;
 }
 
+static int
+has_node(const struct eqml_scene *scene, enum eqml_node_kind kind)
+{
+	size_t i;
+
+	for (i = 0; i < scene->program->node_count; i++)
+		if (scene->program->nodes[i].kind == kind)
+			return 1;
+	return 0;
+}
+
+/* Ask the kernel to blend one pixel of the back picture with another one. An
+ * older kernel does not know this. */
+static int
+can_paint(const struct eqml_wsdisplay *display, uint64_t offset)
+{
+	const uint32_t pitch = (uint32_t)(display->stride / sizeof(uint16_t));
+	const struct wsdisplayio_compose_op op = {
+		.op = WSCOMPOSE_BLEND_RGB565, .width = 1, .height = 1,
+		.src_pitch = pitch, .dst_pitch = pitch, .opacity = 255,
+		.src = offset + sizeof(uint16_t), .dst = offset
+	};
+	struct wsdisplayio_compose request = { .count = 1, .ops = &op };
+
+	return ioctl(display->fd, WSDISPLAYIO_COMPOSE, &request) == 0;
+}
+
 int
 eqml_wsdisplay_accelerate(struct eqml_wsdisplay *display,
     const struct eqml_scene *scene)
@@ -274,6 +323,14 @@ eqml_wsdisplay_accelerate(struct eqml_wsdisplay *display,
 	if (s == NULL)
 		return -1;
 	(void)take_room(used, display->map_size, piece);
+	s->solid = s->texts = SIZE_MAX;
+	if (has_node(scene, EQML_NODE_RECT))
+		s->solid = take_room(used,
+		    (size_t)display->width * SOLID_ROWS, piece);
+	if (has_node(scene, EQML_NODE_TEXT)) {
+		s->text_size = (size_t)display->width * TEXT_ROWS;
+		s->texts = take_room(used, s->text_size, piece);
+	}
 	for (i = 0; i < scene->program->node_count; i++) {
 		const struct eqml_bitmap *bitmap = scene_bitmap(scene, i);
 		size_t offset;
@@ -316,6 +373,14 @@ eqml_wsdisplay_accelerate(struct eqml_wsdisplay *display,
 	}
 	s->size = size;
 	s->offset = memory.offset;
+	if (s->solid != SIZE_MAX && s->solid >= size)
+		s->solid = SIZE_MAX;
+	if (s->texts != SIZE_MAX && s->texts >= size)
+		s->texts = SIZE_MAX;
+	if (s->solid != SIZE_MAX)
+		memset(s->map + s->solid, 255,
+		    (size_t)display->width * SOLID_ROWS);
+	s->can_paint = can_paint(display, s->offset);
 	for (i = 0; i < s->picture_count; i++)
 		upload(s->map + s->pictures[i].offset, s->pictures[i].bitmap);
 	display->surface = s;
@@ -351,6 +416,70 @@ next_op(struct eqml_wsdisplay *display)
 	return &s->ops[s->op_count++];
 }
 
+/* Return nonzero if the hardware has the source of a draw, or can get it. */
+static int
+can_draw(const struct eqml_surface *s, const struct prepared *p,
+    const struct eqml_draw *draw)
+{
+	struct eqml_text_shape shape;
+
+	if (draw->kind == EQML_FILL)
+		return 1;
+	if (draw->kind != EQML_PAINT)
+		return find_picture(s, draw->bitmap) != NULL &&
+		    (draw->kind == EQML_COPY || draw->bitmap->alpha != NULL ||
+		    s->can_paint);
+	if (!s->can_paint)
+		return 0;
+	if (draw->text == NULL)
+		return s->solid != SIZE_MAX;
+	return s->texts != SIZE_MAX &&
+	    eqml_text_shape(p->scene, p->values, draw->text, &shape) == 0 &&
+	    shape.width <= p->line_pixels &&
+	    shape.width * shape.height <= s->text_size;
+}
+
+/* Find the mask of a text, or draw it. If there is no more room, all masks go,
+ * after the hardware has used them. */
+static int
+find_text(struct eqml_wsdisplay *display, const struct prepared *p,
+    const struct eqml_text *text, uint32_t *pitch, uint64_t *offset)
+{
+	struct eqml_surface *s = display->surface;
+	struct eqml_text_shape shape;
+	size_t i, size;
+
+	if (eqml_text_shape(p->scene, p->values, text, &shape) == -1)
+		return -1;
+	size = shape.width * shape.height;
+	*pitch = (uint32_t)shape.width;
+	for (i = 0; i < s->drawn_count; i++)
+		if (s->drawn[i].key == shape.key &&
+		    s->drawn[i].width == shape.width &&
+		    s->drawn[i].height == shape.height) {
+			*offset = s->offset + s->drawn[i].offset;
+			return 0;
+		}
+	if (s->drawn_count == MAX_TEXTS || size > s->text_size - s->text_used) {
+		if (submit(display) == -1)
+			return -1;
+		s->drawn_count = 0;
+		s->text_used = 0;
+	}
+	*offset = s->offset + s->texts + s->text_used;
+	if (eqml_text_mask(p->scene, p->values, text, p->line, p->line_pixels,
+	    s->map + s->texts + s->text_used, shape.width) == -1)
+		return -1;
+	s->drawn[s->drawn_count++] = (struct drawn_text){ .key = shape.key,
+	    .width = shape.width, .height = shape.height,
+	    .offset = s->texts + s->text_used };
+	/* The next mask starts on a cache line of its own. */
+	s->text_used += (size + 63) & ~(size_t)63;
+	if (s->text_used > s->text_size)
+		s->text_used = s->text_size;
+	return 0;
+}
+
 /* Prepare the draws of a region in the back picture. Return 0 if this is not
  * possible with the hardware, and -1 if it failed. */
 static int
@@ -361,36 +490,60 @@ prepare(struct eqml_wsdisplay *display, const struct prepared *p)
 	struct eqml_draw draws[MAX_DRAWS];
 	size_t i, count;
 
-	count = eqml_compose_region(p->scene, &p->region, draws, MAX_DRAWS);
+	count = eqml_compose_region(p->scene, p->values, &p->region, draws,
+	    MAX_DRAWS);
 	for (i = 0; i < count; i++)
-		if (draws[i].kind != EQML_FILL &&
-		    find_picture(s, draws[i].bitmap) == NULL)
-			count = 0;
+		if (!can_draw(s, p, &draws[i]))
+			return 0;
 	if (count == 0)
 		return 0;
 	for (i = 0; i < count; i++) {
 		const struct eqml_draw *draw = &draws[i];
-		struct wsdisplayio_compose_op *op = next_op(display);
-
-		if (op == NULL)
-			return -1;
-		*op = (struct wsdisplayio_compose_op){
+		struct wsdisplayio_compose_op *next, op = {
 			.op = draw->kind == EQML_FILL ? WSCOMPOSE_FILL :
 			    draw->kind == EQML_COPY ? WSCOMPOSE_COPY :
-			    WSCOMPOSE_BLEND,
+			    draw->kind == EQML_PAINT ? WSCOMPOSE_MASK :
+			    draw->bitmap->alpha == NULL ?
+			    WSCOMPOSE_BLEND_RGB565 : WSCOMPOSE_BLEND,
 			.width = draw->width, .height = draw->height,
 			.dst_pitch = pitch, .color = draw->color,
 			.opacity = draw->opacity,
 			.dst = s->offset + ((uint64_t)(p->y + draw->y) * pitch +
 			    p->x + draw->x) * sizeof(uint16_t)
 		};
-		if (draw->kind != EQML_FILL) {
-			op->src_pitch = draw->bitmap->width;
-			op->src = s->offset +
+		uint32_t left = 0;
+
+		if (draw->bitmap != NULL) {
+			op.src_pitch = draw->bitmap->width;
+			op.src = s->offset +
 			    find_picture(s, draw->bitmap)->offset +
 			    ((uint64_t)draw->source_y * draw->bitmap->width +
-			    draw->source_x) * (draw->kind == EQML_COPY ?
+			    draw->source_x) * (draw->bitmap->alpha == NULL ?
 			    sizeof(uint16_t) : sizeof(uint32_t));
+		} else if (draw->text != NULL) {
+			if (find_text(display, p, draw->text, &op.src_pitch,
+			    &op.src) == -1)
+				return -1;
+			op.src += (uint64_t)draw->source_y * op.src_pitch +
+			    draw->source_x;
+		} else if (draw->kind == EQML_PAINT) {
+			op.src_pitch = display->width;
+			op.src = s->offset + s->solid;
+			if (op.height > SOLID_ROWS) {
+				left = op.height - SOLID_ROWS;
+				op.height = SOLID_ROWS;
+			}
+		}
+		for (;;) {
+			next = next_op(display);
+			if (next == NULL)
+				return -1;
+			*next = op;
+			if (left == 0)
+				break;
+			op.dst += (uint64_t)op.height * pitch * sizeof(uint16_t);
+			op.height = left < SOLID_ROWS ? left : SOLID_ROWS;
+			left -= op.height;
 		}
 	}
 	return 1;

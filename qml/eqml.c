@@ -72,6 +72,11 @@ prepare_run(const struct eqml_scene *scene, const struct eqml_text *text,
 {
 	size_t i;
 
+	if (text->pixel_size < 7 || text->pixel_size > 64 || text->glyph_width > 64 ||
+	    (text->anchors & ~(EQML_HCENTER | EQML_VCENTER)) != 0) {
+		errno = EINVAL;
+		return -1;
+	}
 	memset(run, 0, sizeof(*run));
 	run->prefix = text->prefix;
 	if (string_length(text->prefix, &run->prefix_length) == -1)
@@ -136,7 +141,6 @@ validate_scene(const struct eqml_scene *scene, const int32_t *values,
 	}
 	for (i = 0; i < scene->item_count; i++) {
 		const struct eqml_item *item = &scene->items[i];
-		const struct eqml_text *text;
 		struct text_run run;
 
 		if (item->kind == EQML_RECT || (item->kind == EQML_IMAGE &&
@@ -146,13 +150,7 @@ validate_scene(const struct eqml_scene *scene, const int32_t *values,
 			errno = EINVAL;
 			return -1;
 		}
-		text = &item->data.text;
-		if (text->pixel_size < 7 || text->pixel_size > 64 || text->glyph_width > 64 ||
-		    (text->anchors & ~(EQML_HCENTER | EQML_VCENTER)) != 0) {
-			errno = EINVAL;
-			return -1;
-		}
-		if (prepare_run(scene, text, values, &run) == -1)
+		if (prepare_run(scene, &item->data.text, values, &run) == -1)
 			return -1;
 	}
 	return 0;
@@ -644,8 +642,71 @@ clip_draw(const struct eqml_region *region, int32_t x, int32_t y,
 	return 1;
 }
 
+/* FNV-1a, a hash that needs no table. */
+static uint64_t
+hash_byte(uint64_t hash, unsigned int byte)
+{
+	return (hash ^ byte) * 0x100000001b3ULL;
+}
+
+static uint64_t
+text_key(const struct text_run *run, const struct eqml_text *text)
+{
+	uint64_t hash = 0xcbf29ce484222325ULL;
+	size_t i;
+
+	hash = hash_byte(hash, text->pixel_size);
+	hash = hash_byte(hash, text->glyph_width);
+	for (i = 0; i < run->length; i++)
+		hash = hash_byte(hash, run_character(run, i));
+	return hash;
+}
+
+int
+eqml_text_shape(const struct eqml_scene *scene, const int32_t *values,
+    const struct eqml_text *text, struct eqml_text_shape *shape)
+{
+	struct text_run run;
+
+	if (prepare_run(scene, text, values, &run) == -1)
+		return -1;
+	shape->width = (size_t)text_width(&run, text);
+	shape->height = text->pixel_size;
+	shape->key = text_key(&run, text);
+	return 0;
+}
+
+int
+eqml_text_mask(const struct eqml_scene *scene, const int32_t *values,
+    const struct eqml_text *text, uint16_t *line, size_t line_pixels,
+    uint8_t *mask, size_t pitch)
+{
+	struct eqml_text white = *text;
+	struct eqml_region all = { 0, 0, 0, text->pixel_size };
+	struct text_run run;
+	size_t width, x;
+	uint16_t y;
+
+	if (prepare_run(scene, text, values, &run) == -1)
+		return -1;
+	width = (size_t)text_width(&run, text);
+	if (width > line_pixels || width > pitch || width > UINT16_MAX) {
+		errno = EINVAL;
+		return -1;
+	}
+	all.width = (uint16_t)width;
+	white.color = 0xffff;
+	for (y = 0; y < text->pixel_size; y++, mask += pitch) {
+		memset(line, 0, width * sizeof(*line));
+		draw_text_row(&all, &white, &run, 0, 0, y, line, 0);
+		for (x = 0; x < width; x++)
+			mask[x] = (uint8_t)line[x];
+	}
+	return 0;
+}
+
 size_t
-eqml_compose_region(const struct eqml_scene *scene,
+eqml_compose_region(const struct eqml_scene *scene, const int32_t *values,
     const struct eqml_region *region, struct eqml_draw *draws, size_t limit)
 {
 	struct near_items near;
@@ -671,28 +732,47 @@ eqml_compose_region(const struct eqml_scene *scene,
 		    .height = region->height, .color = scene->background };
 	for (i = cover < 0 ? 0 : (size_t)cover; i < near.count; i++) {
 		const struct eqml_item *item = near_item(&near, i);
-		struct eqml_draw draw = { .kind = EQML_FILL };
+		struct eqml_draw draw = { .kind = EQML_FILL,
+		    .opacity = (uint8_t)(255 - item->transparency) };
 
 		if (item->transparency == 255)
 			continue;
-		if (item->kind == EQML_RECT && item->transparency == 0) {
+		if (item->kind == EQML_RECT) {
 			const struct eqml_rect *rect = &item->data.rect;
 
+			if (item->transparency != 0)
+				draw.kind = EQML_PAINT;
 			draw.color = rect->color;
 			if (!clip_draw(region, rect->x, rect->y, rect->width,
 			    rect->height, &draw))
 				continue;
-		} else if (item->kind == EQML_IMAGE &&
-		    (item->data.image.bitmap->alpha != NULL ||
-		    item->transparency == 0)) {
+		} else if (item->kind == EQML_IMAGE) {
 			const struct eqml_image *image = &item->data.image;
 
 			draw.bitmap = image->bitmap;
-			draw.kind = image->bitmap->alpha != NULL ? EQML_BLEND :
-			    EQML_COPY;
-			draw.opacity = (uint8_t)(255 - item->transparency);
+			draw.kind = image->bitmap->alpha != NULL ||
+			    item->transparency != 0 ? EQML_BLEND : EQML_COPY;
 			if (!clip_draw(region, image->x, image->y,
 			    image->bitmap->width, image->bitmap->height, &draw))
+				continue;
+		} else if (item->kind == EQML_TEXT) {
+			const struct eqml_text *text = &item->data.text;
+			struct text_run run;
+			int64_t left, width;
+
+			if (prepare_run(scene, text, values, &run) == -1)
+				return 0;
+			left = text_left(text, &run);
+			width = text_width(&run, text);
+			if (left < INT32_MIN || left > INT32_MAX ||
+			    width > UINT16_MAX)
+				return 0;
+			draw.kind = EQML_PAINT;
+			draw.color = text->color;
+			draw.text = text;
+			if (!clip_draw(region, (int32_t)left,
+			    (int32_t)text_top(text), (uint16_t)width,
+			    text->pixel_size, &draw))
 				continue;
 		} else
 			return 0;

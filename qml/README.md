@@ -232,11 +232,12 @@ After success, `eqml_wsdisplay_present_region_at()` prepares a region in a back
 picture, and `eqml_wsdisplay_flush()` copies all prepared regions to the screen
 together. Call the flush after `eqml_ui_present()`; without the hardware it does
 nothing. The scene, the values and the line buffer must stay valid until then.
-`eqml_compose_region()` makes the list of draws. A region that has only images,
-opaque rectangles and the background goes to the hardware. The CPU draws other
-regions into the back picture: those with text, with a translucent rectangle,
-with a translucent image that has no alpha, or with an image that is not in the
-compiled scene. The hardware can round a blended color channel by one step to
+`eqml_compose_region()` makes the list of draws. The hardware draws images,
+rectangles and texts, also translucent ones. The CPU makes a mask of the letters
+only when a text changes. The CPU draws a region into the back picture if it has
+an image that is not in the compiled scene, or more than 32 layers. It also does
+this for texts and for layers without their own alpha if the kernel is older and
+has no `WSCOMPOSE_MASK`. The hardware can round a blended color channel by one step to
 the other side. If the hardware fails, the CPU draws the prepared regions again,
 and all later ones.
 

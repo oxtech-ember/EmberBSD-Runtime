@@ -136,23 +136,38 @@ int eqml_render_region(const struct eqml_scene *, const int32_t *values,
     const struct eqml_region *, uint16_t *line, size_t line_pixels,
     eqml_write_row_fn, void *);
 
-enum eqml_draw_kind { EQML_FILL, EQML_COPY, EQML_BLEND };
+enum eqml_draw_kind { EQML_FILL, EQML_COPY, EQML_BLEND, EQML_PAINT };
 
 /* One rectangle for a pixel processor. x and y are scene coordinates. */
 struct eqml_draw {
 	enum eqml_draw_kind kind;
 	uint16_t x, y, width, height;
-	uint16_t color; /* EQML_FILL */
-	uint8_t opacity; /* EQML_BLEND, 255 = opaque */
-	const struct eqml_bitmap *bitmap; /* its rectangle starts at source_* */
+	uint16_t color; /* EQML_FILL and EQML_PAINT */
+	uint8_t opacity; /* EQML_BLEND and EQML_PAINT, 255 = opaque */
+	/* A copy or a blend has a bitmap. A paint has a text, and paints its
+	 * letters, or no source, and paints the full rectangle. The draw starts
+	 * at source_* in the bitmap or in the text. */
+	const struct eqml_bitmap *bitmap;
+	const struct eqml_text *text;
 	uint16_t source_x, source_y;
 };
 
 /* Describe a region as draws in sequence, which give the picture that
- * eqml_render_region() gives. A copy uses an opaque bitmap, and a blend uses
- * one with alpha. Return the number of draws, or 0 if the region has other
- * contents or needs more than the limit. */
-size_t eqml_compose_region(const struct eqml_scene *,
+ * eqml_render_region() gives. A copy uses a bitmap without alpha. Return the
+ * number of draws, or 0 if the region needs more than the limit or is not
+ * correct. */
+size_t eqml_compose_region(const struct eqml_scene *, const int32_t *values,
     const struct eqml_region *, struct eqml_draw *, size_t limit);
+
+/* The size of a text in pixels, and a hash of its letters and size to find a
+ * mask again. Return 0, or -1 with errno set. */
+struct eqml_text_shape { size_t width, height; uint64_t key; };
+int eqml_text_shape(const struct eqml_scene *, const int32_t *values,
+    const struct eqml_text *, struct eqml_text_shape *);
+/* Write a text as a mask: 255 in the letters and 0 around them. line has
+ * storage for one row of the text. Return 0, or -1 with errno set. */
+int eqml_text_mask(const struct eqml_scene *, const int32_t *values,
+    const struct eqml_text *, uint16_t *line, size_t line_pixels,
+    uint8_t *mask, size_t pitch);
 
 #endif /* EQML_H */

@@ -373,8 +373,11 @@ capture_part(void *cookie, uint16_t y, const uint16_t *pixels, uint16_t width)
 
 /* Do the draws of a region as a pixel processor does. */
 static void
-compose_reference(uint16_t *screen, const struct eqml_draw *draws, size_t count)
+compose_reference(const struct eqml_scene *scene, uint16_t *screen,
+    const struct eqml_draw *draws, size_t count)
 {
+	static uint8_t mask[64 * 256];
+	uint16_t line[256];
 	size_t i;
 	unsigned int x, y;
 
@@ -383,11 +386,25 @@ compose_reference(uint16_t *screen, const struct eqml_draw *draws, size_t count)
 
 		assert(d->width != 0 && d->height != 0 &&
 		    d->x + d->width <= WIDTH && d->y + d->height <= HEIGHT);
-		if (d->kind != EQML_FILL)
+		assert((d->kind == EQML_COPY || d->kind == EQML_BLEND) ==
+		    (d->bitmap != NULL));
+		if (d->bitmap != NULL)
 			assert(d->source_x + d->width <= d->bitmap->width &&
-			    d->source_y + d->height <= d->bitmap->height);
-		assert((d->kind == EQML_BLEND) ==
-		    (d->kind != EQML_FILL && d->bitmap->alpha != NULL));
+			    d->source_y + d->height <= d->bitmap->height &&
+			    (d->kind == EQML_BLEND) == (d->opacity != 255 ||
+			    d->bitmap->alpha != NULL));
+		if (d->text != NULL) {
+			struct eqml_text_shape shape;
+
+			assert(d->kind == EQML_PAINT && eqml_text_shape(scene,
+			    NULL, d->text, &shape) == 0 && shape.width <= 256 &&
+			    d->source_x + d->width <= shape.width &&
+			    d->source_y + d->height <= shape.height);
+			memset(mask, 7, sizeof(mask));
+			assert(eqml_text_mask(scene, NULL, d->text, line, 256,
+			    mask, 256) == 0);
+			assert(shape.width == 256 || mask[shape.width] == 7);
+		}
 		for (y = 0; y < d->height; y++) {
 			for (x = 0; x < d->width; x++) {
 				uint16_t *to = &screen[(d->y + y) * WIDTH +
@@ -399,6 +416,17 @@ compose_reference(uint16_t *screen, const struct eqml_draw *draws, size_t count)
 					*to = d->color;
 					continue;
 				}
+				if (d->kind == EQML_PAINT) {
+					const uint8_t a = d->text == NULL ? 255 :
+					    mask[(d->source_y + y) * 256 +
+					    d->source_x + x];
+
+					assert(a == 0 || a == 255);
+					if (a != 0)
+						*to = blend_reference(*to,
+						    d->color, 255U - d->opacity);
+					continue;
+				}
 				at = (size_t)(d->source_y + y) *
 				    d->bitmap->width + d->source_x + x;
 				eqml_bitmap_read(d->bitmap,
@@ -408,9 +436,10 @@ compose_reference(uint16_t *screen, const struct eqml_draw *draws, size_t count)
 					*to = from;
 				else
 					*to = blend_reference(*to,
-					    from, 255U -
-					    (d->opacity * d->bitmap->alpha[at] +
-					    127U) / 255U);
+					    from, 255U - (d->opacity *
+					    (d->bitmap->alpha == NULL ? 255U :
+					    d->bitmap->alpha[at]) + 127U) /
+					    255U);
 			}
 		}
 	}
@@ -601,13 +630,14 @@ test_random_layers(void)
 		{
 			static uint16_t screen[WIDTH * HEIGHT];
 			struct eqml_draw draws[8];
-			const size_t count = eqml_compose_region(&scene, &region,
+			const size_t count = eqml_compose_region(&scene, NULL, &region,
 			    draws, 8);
 
-			assert(count <= 8);
+			/* Only a long list of items needs the CPU. */
+			assert(count <= 8 && (count != 0 || scene.item_count > 7));
 			for (i = 0; i < WIDTH * HEIGHT; i++)
 				screen[i] = 0xa5a5;
-			compose_reference(screen, draws, count);
+			compose_reference(&scene, screen, draws, count);
 			composed += count != 0;
 			for (y = 0; y < HEIGHT; y++) {
 				for (x = 0; x < WIDTH; x++) {
@@ -623,8 +653,7 @@ test_random_layers(void)
 			}
 		}
 	}
-	/* Layers without translucent rectangles are frequent enough. */
-	assert(composed > 1000);
+	assert(composed > 3500);
 }
 
 /* What the pixel processor cannot draw goes to the CPU. */
@@ -647,26 +676,112 @@ test_compose_limits(void)
 	const struct eqml_region outside = { 7, 7, 2, 1 }, empty = { 1, 1, 0, 1 };
 	struct eqml_draw draws[3];
 
-	assert(eqml_compose_region(&scene, &all, draws, 3) == 3);
-	assert(eqml_compose_region(&scene, &all, draws, 2) == 0);
-	assert(eqml_compose_region(&scene, &all, draws, 0) == 0);
-	assert(eqml_compose_region(&scene, &corner, draws, 1) == 1);
-	assert(eqml_compose_region(&scene, &outside, draws, 3) == 0);
-	assert(eqml_compose_region(&scene, &empty, draws, 3) == 0);
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 3);
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 2) == 0);
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 0) == 0);
+	assert(eqml_compose_region(&scene, NULL, &corner, draws, 1) == 1);
+	assert(eqml_compose_region(&scene, NULL, &outside, draws, 3) == 0);
+	assert(eqml_compose_region(&scene, NULL, &empty, draws, 3) == 0);
 	items[0].transparency = 100;
-	assert(eqml_compose_region(&scene, &all, draws, 3) == 3);
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 3);
 	assert(draws[1].kind == EQML_BLEND && draws[1].opacity == 155);
 	/* An invisible item needs no draw. */
 	items[0].transparency = 255;
-	assert(eqml_compose_region(&scene, &all, draws, 3) == 2);
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 2);
 	items[0].data.image.bitmap = &opaque;
 	items[0].transparency = 1;
-	assert(eqml_compose_region(&scene, &all, draws, 3) == 0);
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 3);
+	assert(draws[1].kind == EQML_BLEND && draws[1].opacity == 254);
 	items[0] = (struct eqml_item){ .kind = EQML_TEXT, .data.text = {
 	    .prefix = "a", .binding = -1, .pixel_size = 8 } };
-	assert(eqml_compose_region(&scene, &all, draws, 3) == 0);
-	assert(eqml_compose_region(&scene, &corner, draws, 3) == 0 ||
-	    draws[0].kind == EQML_FILL);
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 3);
+	assert(draws[1].kind == EQML_PAINT &&
+	    draws[1].text == &items[0].data.text);
+	/* The CPU reports a text that it cannot draw. */
+	items[0].data.text.prefix = "\n";
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 0);
+	items[0].data.text.prefix = "a";
+	items[0].data.text.pixel_size = 100;
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 0);
+	items[0].data.text.pixel_size = 16;
+	items[0].data.text.glyph_width = 200;
+	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 0);
+}
+
+/* Draw random texts in both ways, and compare the keys of equal texts. */
+static void
+test_text_masks(void)
+{
+	static const char *const words[] = { "A", "Hello", "37 %", "" };
+	const struct eqml_int properties[] = { { "n", 0 } };
+	uint16_t line[256];
+	unsigned int round, x, y;
+
+	for (round = 0; round < 3000; round++) {
+		const int32_t values[] = { (int32_t)next_random(2000) - 1000 };
+		struct eqml_item item = { .kind = EQML_TEXT,
+		    .transparency = next_random(2) != 0 ? 0 :
+		    (uint8_t)next_random(255) };
+		const struct eqml_scene scene = { .width = WIDTH,
+		    .height = HEIGHT, .background = (uint16_t)next_random(65536),
+		    .items = &item, .item_count = 1, .properties = properties,
+		    .property_count = 1 };
+		struct capture capture = { .fail_at = -1 };
+		struct eqml_text *text = &item.data.text;
+		struct eqml_text_shape shape, other;
+		struct eqml_region region;
+		struct eqml_draw draws[2];
+		static uint8_t mask[64 * 1024];
+		size_t count;
+
+		text->prefix = words[next_random(4)];
+		text->binding = next_random(2) != 0 ? 0 : -1;
+		text->suffix = "s";
+		text->x = (int32_t)next_random(WIDTH) - 20;
+		text->y = (int32_t)next_random(HEIGHT) - 10;
+		text->pixel_size = (uint8_t)(7 + next_random(18));
+		text->glyph_width = (uint8_t)next_random(12);
+		text->color = (uint16_t)next_random(65536);
+		region.x = (uint16_t)next_random(WIDTH);
+		region.y = (uint16_t)next_random(HEIGHT);
+		region.width = (uint16_t)(1 + next_random(WIDTH - region.x));
+		region.height = (uint16_t)(1 + next_random(HEIGHT - region.y));
+		assert(eqml_render_region(&scene, values, &region, line, 256,
+		    capture_part, &capture) == 0);
+		assert(eqml_text_shape(&scene, values, text, &shape) == 0);
+		count = eqml_compose_region(&scene, values, &region, draws, 2);
+		assert(count == 1 || count == 2);
+		{
+			uint16_t wide[1024];
+
+			assert(shape.width <= 1024 && eqml_text_mask(&scene,
+			    values, text, wide, 1024, mask, 1024) == 0);
+		}
+		for (y = 0; y < region.height; y++) {
+			for (x = 0; x < region.width; x++) {
+				const struct eqml_draw *d = &draws[1];
+				const unsigned int px = region.x + x;
+				const unsigned int py = region.y + y;
+				uint16_t want = scene.background;
+
+				if (count == 2 && px >= d->x && py >= d->y &&
+				    px < d->x + d->width &&
+				    py < d->y + d->height &&
+				    mask[(d->source_y + py - d->y) * 1024 +
+				    d->source_x + px - d->x] != 0)
+					want = blend_reference(want, d->color,
+					    255U - d->opacity);
+				assert(capture.pixels[py * WIDTH + x] == want);
+			}
+		}
+		text->color = 0;
+		text->x++;
+		assert(eqml_text_shape(&scene, values, text, &other) == 0 &&
+		    other.key == shape.key);
+		text->pixel_size++;
+		assert(eqml_text_shape(&scene, values, text, &other) == 0 &&
+		    other.key != shape.key);
+	}
 }
 
 /* Report whether a cell of this size samples a set bit at one position. */
@@ -764,7 +879,8 @@ main(void)
 	test_random_layers();
 	test_damaged_pack();
 	test_compose_limits();
+	test_text_masks();
 	test_random_text();
-	puts("eqml renderer: 11 tests passed");
+	puts("eqml renderer: 12 tests passed");
 	return 0;
 }
