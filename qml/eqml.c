@@ -16,36 +16,150 @@ struct text_run {
 	const char *prefix;
 	const char *suffix;
 	char number[11];
+	/* In bytes, and the length in letters. */
 	size_t prefix_length;
 	size_t number_length;
 	size_t suffix_length;
 	size_t length;
 };
 
+static const struct eqml_translations *translations;
+static const char *const *translated;
 
-static int
-string_length(const char *string, size_t *length)
+int
+eqml_set_language(const struct eqml_translations *t, const char *name)
 {
 	size_t i;
 
-	if (string == NULL) {
-		*length = 0;
+	if (name == NULL) {
+		translated = NULL;
 		return 0;
 	}
-	for (i = 0; i <= EQML_MAX_TEXT_BYTES; i++) {
-		unsigned char c = (unsigned char)string[i];
-
-		if (c == '\0') {
-			*length = i;
+	for (i = 0; t != NULL && i < t->language_count; i++) {
+		if (strcmp(t->languages[i].name, name) == 0) {
+			translations = t;
+			translated = t->languages[i].texts;
 			return 0;
 		}
-		if (c < 0x20 || c > 0x7e) {
+	}
+	errno = ENOENT;
+	return -1;
+}
+
+static int
+compare_message(const struct eqml_message *m, const char *context,
+    const char *source, const char *disambiguation)
+{
+	int order = strcmp(source, m->source);
+
+	if (order == 0)
+		order = strcmp(context, m->context);
+	return order != 0 ? order : strcmp(disambiguation == NULL ? "" :
+	    disambiguation, m->disambiguation == NULL ? "" : m->disambiguation);
+}
+
+static const char *
+find_text(const char *context, const char *source, const char *disambiguation)
+{
+	size_t low = 0, high = translations->message_count;
+
+	while (low < high) {
+		const size_t middle = low + (high - low) / 2;
+		const int order = compare_message(
+		    &translations->messages[middle], context, source,
+		    disambiguation);
+
+		if (order == 0)
+			return translated[middle];
+		if (order < 0)
+			high = middle;
+		else
+			low = middle + 1;
+	}
+	return NULL;
+}
+
+const char *
+eqml_translate(const char *context, const char *source,
+    const char *disambiguation)
+{
+	const char *text;
+
+	if (translated == NULL || context == NULL || source == NULL)
+		return source;
+	text = find_text(context, source, disambiguation);
+	if (text == NULL && disambiguation != NULL)
+		text = find_text(context, source, NULL);
+	return text != NULL ? text : source;
+}
+
+size_t
+eqml_next_letter(const char *string, uint32_t *code)
+{
+	const unsigned char *s = (const unsigned char *)string;
+	static const uint32_t least[] = { 0x20, 0x80, 0x800, 0x10000 };
+	const size_t more = s[0] < 0x80 ? 0 : (s[0] & 0xe0) == 0xc0 ? 1 :
+	    (s[0] & 0xf0) == 0xe0 ? 2 : (s[0] & 0xf8) == 0xf0 ? 3 : 4;
+	size_t i;
+
+	if (more == 4)
+		return 0;
+	*code = more == 0 ? s[0] : s[0] & (0x3fU >> more);
+	for (i = 1; i <= more; i++) {
+		if ((s[i] & 0xc0) != 0x80)
+			return 0;
+		*code = *code << 6 | (s[i] & 0x3fU);
+	}
+	if (*code < least[more] || (*code >= 0x7f && *code < 0xa0) ||
+	    (*code >= 0xd800 && *code < 0xe000) || *code > 0x10ffff)
+		return 0;
+	return more + 1;
+}
+
+/* Add the letters of a string to a count. */
+static int
+string_length(const char *string, size_t *length, size_t *letters)
+{
+	size_t i = 0;
+
+	while (string != NULL && string[i] != '\0') {
+		uint32_t code;
+		const size_t size = eqml_next_letter(string + i, &code);
+
+		if (size == 0) {
 			errno = EILSEQ;
 			return -1;
 		}
+		i += size;
+		if (i > EQML_MAX_TEXT_BYTES) {
+			errno = E2BIG;
+			return -1;
+		}
+		(*letters)++;
 	}
-	errno = E2BIG;
-	return -1;
+	*length = i;
+	return 0;
+}
+
+static const uint8_t *
+find_glyph(uint32_t code)
+{
+	size_t low = 0;
+	size_t high = sizeof(eqml_font8x8_more) / sizeof(eqml_font8x8_more[0]);
+
+	if (code < 0x7f)
+		return eqml_font8x8[code - 0x20];
+	while (low < high) {
+		const size_t middle = (low + high) / 2;
+
+		if (eqml_font8x8_more[middle].code == code)
+			return eqml_font8x8_more[middle].rows;
+		if (eqml_font8x8_more[middle].code < code)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	return code == 0xa0 ? eqml_font8x8[0] : eqml_font8x8['?' - 0x20];
 }
 
 static void
@@ -78,30 +192,28 @@ prepare_run(const struct eqml_scene *scene, const struct eqml_text *text,
 		return -1;
 	}
 	memset(run, 0, sizeof(*run));
-	run->prefix = text->prefix;
-	if (string_length(text->prefix, &run->prefix_length) == -1)
-		return -1;
-	if (text->binding == -1) {
-		run->length = run->prefix_length;
-		return 0;
+	/* The source is a better label than none for a wrong translation. */
+	run->prefix = eqml_translate(text->context, text->prefix,
+	    text->disambiguation);
+	if (string_length(run->prefix, &run->prefix_length, &run->length) == -1) {
+		run->length = 0;
+		run->prefix = text->prefix;
+		if (string_length(run->prefix, &run->prefix_length,
+		    &run->length) == -1)
+			return -1;
 	}
+	if (text->binding == -1)
+		return 0;
 	if (text->binding < 0 || (size_t)text->binding >= scene->property_count ||
 	    values == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
 	run->suffix = text->suffix;
-	if (string_length(text->suffix, &run->suffix_length) == -1)
+	if (string_length(text->suffix, &run->suffix_length, &run->length) == -1)
 		return -1;
 	format_integer(values[text->binding], run->number, &run->number_length);
-	if (run->prefix_length > SIZE_MAX - run->number_length ||
-	    run->prefix_length + run->number_length >
-	    SIZE_MAX - run->suffix_length) {
-		errno = EOVERFLOW;
-		return -1;
-	}
-	run->length = run->prefix_length + run->number_length +
-	    run->suffix_length;
+	run->length += run->number_length;
 	for (i = 0; i < run->number_length / 2; i++) {
 		char c = run->number[i];
 
@@ -111,16 +223,26 @@ prepare_run(const struct eqml_scene *scene, const struct eqml_text *text,
 	return 0;
 }
 
-static uint8_t
-run_character(const struct text_run *run, size_t index)
+/* Take the letter at a place in bytes and move the place to the next one. */
+static uint32_t
+run_letter(const struct text_run *run, size_t *place)
 {
-	if (index < run->prefix_length)
-		return (uint8_t)run->prefix[index];
-	index -= run->prefix_length;
-	if (index < run->number_length)
-		return (uint8_t)run->number[index];
-	index -= run->number_length;
-	return (uint8_t)run->suffix[index];
+	const char *string = run->prefix;
+	size_t at = *place;
+	uint32_t code = ' ';
+
+	if (at >= run->prefix_length) {
+		at -= run->prefix_length;
+		string = run->number;
+		if (at >= run->number_length) {
+			at -= run->number_length;
+			string = run->suffix;
+		}
+	}
+	/* prepare_run() has checked the letters. */
+	*place += string == run->number ? 1 :
+	    eqml_next_letter(string + at, &code);
+	return string == run->number ? (uint32_t)string[at] : code;
 }
 
 static int
@@ -474,7 +596,7 @@ draw_text_row(const struct eqml_region *region, const struct eqml_text *text,
 {
 	int64_t local_y = (int64_t)y - top;
 	int64_t advance, spacing;
-	size_t character;
+	size_t character, place = 0;
 	unsigned int pixel_size = text->pixel_size;
 	unsigned int cell = text->glyph_width ? text->glyph_width : pixel_size;
 	unsigned int source_y, source_y_end, y_index, x;
@@ -505,12 +627,14 @@ draw_text_row(const struct eqml_region *region, const struct eqml_text *text,
 	    left += advance) {
 		const uint8_t *glyph;
 		unsigned int bits = 0, first = 0, last = cell;
+		uint32_t code;
 
 		if (left >= region->x + region->width)
 			break;
+		code = run_letter(run, &place);
 		if (left + cell <= region->x)
 			continue;
-		glyph = eqml_font8x8[run_character(run, character) - 0x20];
+		glyph = find_glyph(code);
 		for (y_index = source_y; y_index < source_y_end; y_index++)
 			bits |= glyph[y_index];
 		if (bits == 0)
@@ -653,12 +777,17 @@ static uint64_t
 text_key(const struct text_run *run, const struct eqml_text *text)
 {
 	uint64_t hash = 0xcbf29ce484222325ULL;
-	size_t i;
+	size_t i, place = 0;
 
 	hash = hash_byte(hash, text->pixel_size);
 	hash = hash_byte(hash, text->glyph_width);
-	for (i = 0; i < run->length; i++)
-		hash = hash_byte(hash, run_character(run, i));
+	for (i = 0; i < run->length; i++) {
+		const uint32_t code = run_letter(run, &place);
+
+		hash = hash_byte(hash, code & 0xff);
+		hash = hash_byte(hash, code >> 8 & 0xff);
+		hash = hash_byte(hash, code >> 16);
+	}
 	return hash;
 }
 

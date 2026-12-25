@@ -9,7 +9,8 @@ ROOT=..
 
 .PHONY: test clean
 
-test: ${OUT}/test_eqml ${OUT}/test_input ${OUT}/test_animation ${OUT}/test_damage
+test: ${OUT}/test_translate ${OUT}/test_eqml ${OUT}/test_input ${OUT}/test_animation ${OUT}/test_damage
+	${OUT}/test_translate
 	${OUT}/test_eqml
 	${OUT}/test_input
 	${OUT}/test_animation
@@ -19,17 +20,21 @@ ${OUT}/test_eqml: test_eqml.c ${ROOT}/eqml.c ${ROOT}/eqml.h ${ROOT}/eqml_font8x8
 	mkdir -p ${OUT}
 	${CC} ${CFLAGS} ${WARNINGS} -I${ROOT} ${ROOT}/eqml.c test_eqml.c -o $@
 
-${OUT}/test_input: test_input.c ${ROOT}/eqml_input.c ${ROOT}/eqml_input.h ${ROOT}/eqml.h
+${OUT}/test_input: test_input.c ${ROOT}/eqml.c ${ROOT}/eqml_input.c ${ROOT}/eqml_input.h ${ROOT}/eqml.h ${ROOT}/eqml_font8x8.h
 	mkdir -p ${OUT}
-	${CC} ${CFLAGS} ${WARNINGS} -I${ROOT} ${ROOT}/eqml_input.c test_input.c -o $@
+	${CC} ${CFLAGS} ${WARNINGS} -I${ROOT} ${ROOT}/eqml.c ${ROOT}/eqml_input.c test_input.c -o $@
 
-${OUT}/test_animation: test_animation.c ${ROOT}/eqml_input.c ${ROOT}/eqml_input.h ${ROOT}/eqml.h
+${OUT}/test_animation: test_animation.c ${ROOT}/eqml.c ${ROOT}/eqml_input.c ${ROOT}/eqml_input.h ${ROOT}/eqml.h ${ROOT}/eqml_font8x8.h
 	mkdir -p ${OUT}
-	${CC} ${CFLAGS} ${WARNINGS} -I${ROOT} ${ROOT}/eqml_input.c test_animation.c -o $@
+	${CC} ${CFLAGS} ${WARNINGS} -I${ROOT} ${ROOT}/eqml.c ${ROOT}/eqml_input.c test_animation.c -o $@
 
 clean:
-	rm -f ${OUT}/test_eqml ${OUT}/test_input ${OUT}/test_animation ${OUT}/test_damage
+	rm -f ${OUT}/test_translate ${OUT}/test_eqml ${OUT}/test_input ${OUT}/test_animation ${OUT}/test_damage
 
 ${OUT}/test_damage: test_damage.c ${ROOT}/eqml.c ${ROOT}/eqml_input.c ${ROOT}/eqml.h ${ROOT}/eqml_input.h ${ROOT}/eqml_font8x8.h
 	mkdir -p ${OUT}
 	${CC} ${CFLAGS} ${WARNINGS} -I${ROOT} ${ROOT}/eqml.c ${ROOT}/eqml_input.c test_damage.c -o $@
+
+${OUT}/test_translate: test_translate.c ${ROOT}/eqml.c ${ROOT}/eqml_input.c ${ROOT}/eqml.h ${ROOT}/eqml_input.h ${ROOT}/eqml_font8x8.h
+	mkdir -p ${OUT}
+	${CC} ${CFLAGS} ${WARNINGS} -I${ROOT} ${ROOT}/eqml.c ${ROOT}/eqml_input.c test_translate.c -o $@

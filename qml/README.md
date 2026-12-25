@@ -1,6 +1,6 @@
 # EmberBSD QML scene renderer
 
-This directory implements `EQML_SCENE_ABI 5`, the small target-side runtime
+This directory implements `EQML_SCENE_ABI 6`, the small target-side runtime
 contract for compiled static scenes and opt-in interactive scenes. The SDK compiler owns QML
 parsing and emits a C translation unit defining `const struct eqml_scene
 eqml_app` (or another selected public symbol). Runtime does not parse QML or
@@ -48,7 +48,9 @@ again. A text item with `binding == -1` displays its `prefix` as a literal
 displays `prefix`, the signed base-10 value, then `suffix`. `INT32_MIN` is
 supported.
 
-The renderer supports one-line printable ASCII text (bytes 0x20 through 0x7e).
+The renderer supports one-line UTF-8 text without control characters. The bitmap
+font has printable ASCII, the Russian letters and the signs `«»–—…°·`. Another
+letter appears as `?`. A wrong UTF-8 sequence is an error (`EILSEQ`).
 Each literal part (`prefix` or `suffix`) is limited to 4096 bytes. Per-item transparency blends the source into the RGB565 scanline. The scene background is solid. Items paint in array
 order, so later items cover earlier ones. Pixels outside the scene are clipped.
 The static rendering path requires only caller-owned scratch space.
@@ -77,6 +79,16 @@ opaque rectangle or an opaque image covers the full width of the region on a
 row, the renderer does not draw the background and the earlier items on that
 row. Before the first row it lists up to 64 visible items that touch the region
 and looks only at these. The pixels are the same as with item-by-item painting.
+
+### Translations
+
+A label with a `context` shows the text that `eqml_translate()` finds for it:
+the one of the language that the application selected with
+`eqml_set_language()`, or the label itself. The tables come from the TS files of
+Qt Linguist, see
+[Translations](https://github.com/oxtech-ember/EmberBSD-SDK/blob/main/docs/qml.md#translations).
+The selection is for the full program, and the program sets it from the UI
+thread. `eqml_ui_retranslate()` updates a running UI.
 
 ### Compiled images
 
@@ -270,6 +282,8 @@ The 8×8 bitmap table is the printable ASCII subset of
 by Daniel Hepper, derived from public-domain IBM VGA bitmap font data by Marcel
 Sondaar. The source identifies the font data as Public Domain. Attribution
 and the source encoding are retained in [`eqml_font8x8.h`](eqml_font8x8.h).
+EmberBSD contributors drew the letters outside ASCII (BSD-2-Clause). Those that
+look like a Latin letter have its bitmap.
 The renderer and backend are BSD-2-Clause; see the repository [`LICENSE`](../LICENSE).
 
 ## Host fixture and target compile

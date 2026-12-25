@@ -84,6 +84,8 @@ struct eqml_node {
 	int drag_target;
 	int32_t min_x, max_x, min_y, max_y;
 	const struct eqml_bitmap *bitmap;
+	const char *context;	/* not NULL: translate the text */
+	const char *disambiguation;
 };
 
 /* One step of a track. A pause holds the current value and ignores "to". */
@@ -154,6 +156,10 @@ int eqml_ui_pressed(const struct eqml_ui *, size_t);
 const char *eqml_ui_string(const struct eqml_ui *, size_t);
 int eqml_string_copy(char dest[EQML_STRING_CAP], const char *src);
 int eqml_ui_set(struct eqml_ui *, size_t, const char *);
+/* Show the texts of qsTr() in the language of eqml_set_language(), as
+ * QQmlEngine::retranslate(). A text that a handler or the application has set
+ * does not change. */
+int eqml_ui_retranslate(struct eqml_ui *);
 void eqml_ui_log(struct eqml_ui *, const char *);
 /* Compiled QML signals are delivered synchronously to the application.
  * Pass NULL to disconnect. The UI borrows the context until disconnected. */

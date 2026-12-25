@@ -21,7 +21,7 @@ struct placement {
 	int32_t old_text_width;
 	uint8_t transparency, hidden, visible, visiting, ready;
 	uint8_t local_transparency;
-	uint8_t text_changed;
+	uint8_t text_changed, text_set;
 };
 
 struct animation {
@@ -80,12 +80,49 @@ valid_index(const struct eqml_ui *ui, int index)
 	return index >= 0 && (size_t)index < ui->program->node_count;
 }
 
+static int
+copy_text(char *dest, const char *src)
+{
+	size_t i = 0;
+	if (src == NULL)
+		return invalid();
+	while (i < EQML_STRING_CAP && src[i] != 0) {
+		uint32_t code;
+		const size_t size = eqml_next_letter(src + i, &code);
+
+		if (size == 0) {
+			errno = EILSEQ;
+			return -1;
+		}
+		i += size;
+	}
+	if (i >= EQML_STRING_CAP) {
+		errno = E2BIG;
+		return -1;
+	}
+	if (dest != NULL)
+		memmove(dest, src, i + 1);
+	return 0;
+}
+
+/* A wrong or too long translation does not stop the UI: show the source. */
+static const char *
+initial_text(const struct eqml_node *node)
+{
+	const char *text;
+
+	if (node->context == NULL)
+		return node->text != NULL ? node->text : "";
+	text = eqml_translate(node->context, node->text, node->disambiguation);
+	return copy_text(NULL, text) == 0 ? text : node->text;
+}
+
 static const char *
 label(const struct eqml_ui *ui, const struct eqml_node *node)
 {
 	if (node->text_slot >= 0)
 		return ui->strings[node->text_slot];
-	return node->text != NULL ? node->text : "";
+	return initial_text(node);
 }
 
 static int
@@ -98,7 +135,10 @@ static int32_t
 label_width(const struct eqml_node *node, const char *text)
 {
 	int cell = cell_width(node), spacing = (cell + 7) / 8;
-	size_t length = strlen(text);
+	size_t length = 0;
+
+	for (; *text != '\0'; text++)
+		length += ((unsigned char)*text & 0xc0) != 0x80;
 
 	return length != 0 ? (int32_t)length * (cell + spacing) - spacing : 0;
 }
@@ -359,27 +399,6 @@ eqml_ui_present(struct eqml_ui *ui, eqml_present_fn present, void *cookie)
 	return 0;
 }
 
-static int
-copy_text(char *dest, const char *src)
-{
-	size_t i;
-	if (src == NULL)
-		return invalid();
-	for (i = 0; i < EQML_STRING_CAP && src[i] != 0; ++i) {
-		if ((unsigned char)src[i] < 32 || (unsigned char)src[i] > 126) {
-			errno = EILSEQ;
-			return -1;
-		}
-	}
-	if (i == EQML_STRING_CAP) {
-		errno = E2BIG;
-		return -1;
-	}
-	if (dest != NULL)
-		memmove(dest, src, i + 1);
-	return 0;
-}
-
 int
 eqml_string_copy(char dest[EQML_STRING_CAP], const char *src)
 {
@@ -497,7 +516,8 @@ eqml_ui_create(const struct eqml_scene *scene,
 		ui->places[i].local_x = n->x;
 		ui->places[i].local_y = n->y;
 		if (n->kind == EQML_NODE_TEXT && n->text != NULL &&
-		    copy_text(n->text_slot < 0 ? NULL : ui->strings[n->text_slot], n->text) == -1)
+		    copy_text(n->text_slot < 0 ? NULL :
+		    ui->strings[n->text_slot], initial_text(n)) == -1)
 			goto fail;
 	}
 	if (!valid_tracks(ui)) {
@@ -720,15 +740,12 @@ eqml_ui_string(const struct eqml_ui *ui, size_t slot)
 	return ui->strings[slot];
 }
 
-int
-eqml_ui_set(struct eqml_ui *ui, size_t slot, const char *value)
+static int
+set_string(struct eqml_ui *ui, size_t slot, const char *value)
 {
 	size_t i;
 	int nested;
-	if (ui == NULL || slot >= ui->program->string_count || value == NULL)
-		return invalid();
-	if (copy_text(NULL, value) == -1)
-		return -1;
+
 	if (strcmp(ui->strings[slot], value) == 0)
 		return 0;
 	if (ui->notifying >= 16) {
@@ -781,6 +798,44 @@ eqml_ui_set(struct eqml_ui *ui, size_t slot, const char *value)
 		}
 	}
 	return 0;
+}
+
+int
+eqml_ui_set(struct eqml_ui *ui, size_t slot, const char *value)
+{
+	size_t i;
+
+	if (ui == NULL || slot >= ui->program->string_count || value == NULL)
+		return invalid();
+	if (copy_text(NULL, value) == -1)
+		return -1;
+	/* An assignment ends the binding of the text to its qsTr(). */
+	for (i = 0; i < ui->program->node_count; ++i)
+		if (ui->program->nodes[i].kind == EQML_NODE_TEXT &&
+		    ui->program->nodes[i].text_slot == (int)slot)
+			ui->places[i].text_set = 1;
+	return set_string(ui, slot, value);
+}
+
+int
+eqml_ui_retranslate(struct eqml_ui *ui)
+{
+	size_t i;
+
+	if (ui == NULL)
+		return invalid();
+	for (i = 0; i < ui->program->node_count; i++) {
+		const struct eqml_node *n = &ui->program->nodes[i];
+
+		if (n->kind != EQML_NODE_TEXT || n->context == NULL ||
+		    n->text_slot < 0 || ui->places[i].text_set)
+			continue;
+		if (set_string(ui, (size_t)n->text_slot, initial_text(n)) == -1)
+			return -1;
+	}
+	/* The old widths of the other texts are not known here. */
+	full_damage(ui);
+	return eqml_ui_frame(ui) == NULL ? -1 : 0;
 }
 
 void

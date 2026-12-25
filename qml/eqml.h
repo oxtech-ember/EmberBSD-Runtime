@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define EQML_SCENE_ABI 5
+#define EQML_SCENE_ABI 6
 
 enum {
 	EQML_HCENTER = 1,
@@ -31,7 +31,42 @@ struct eqml_text {
 	uint8_t pixel_size;
 	uint8_t anchors;
 	uint8_t glyph_width; /* zero selects the square bitmap cell */
+	const char *context; /* not NULL: translate the prefix */
+	const char *disambiguation;
 };
+
+/* The translations of a program, which the SDK makes from the TS files of Qt
+ * Linguist. The messages are in the order of the bytes of source, context and
+ * disambiguation. A language has a text for each of them, or NULL. */
+struct eqml_message {
+	const char *context, *source;
+	const char *disambiguation; /* or NULL */
+};
+struct eqml_language {
+	const char *name; /* of the TS file, for example "ru" */
+	const char *const *texts;
+};
+struct eqml_translations {
+	const struct eqml_message *messages;
+	size_t message_count;
+	const struct eqml_language *languages;
+	size_t language_count;
+};
+
+/* Select a language by its name for all scenes, or the source texts with NULL.
+ * The program borrows the translations. Return 0, or -1 with errno set if they
+ * do not have the language. Use eqml_ui_retranslate() for each running UI. */
+int eqml_set_language(const struct eqml_translations *, const char *name);
+/* As QCoreApplication::translate(): return the text in the selected language,
+ * or the source. A text with an unknown disambiguation is the one without it. */
+#if defined(__GNUC__)
+__attribute__((format_arg(2)))	/* so that the compiler checks printf() */
+#endif
+const char *eqml_translate(const char *context, const char *source,
+    const char *disambiguation);
+/* Take one letter of a UTF-8 string. Return its size in bytes, or 0 for a wrong
+ * sequence or a control character. */
+size_t eqml_next_letter(const char *, uint32_t *code);
 
 enum eqml_item_kind {
 	EQML_TEXT,
