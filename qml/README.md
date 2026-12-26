@@ -1,6 +1,6 @@
 # EmberBSD QML scene renderer
 
-This directory implements `EQML_SCENE_ABI 10`, the small target-side runtime
+This directory implements `EQML_SCENE_ABI 11`, the small target-side runtime
 contract for compiled static scenes and opt-in interactive scenes. The SDK compiler owns QML
 parsing and emits a C translation unit defining `const struct eqml_scene
 eqml_app` (or another selected public symbol). Runtime does not parse QML or
@@ -261,7 +261,9 @@ the timeout is zero before it. Each value depends only on the time since then:
 a late frame skips motion and does not slow it. The tracks need no storage at run
 time. `eqml_ui_create()` refuses two tracks for one property and a track for a
 property that an anchor or a press binding controls. After the last finite track
-ends, the tracks request no more ticks.
+ends, the tracks request no more ticks. A track of a hidden node also requests none,
+because nobody sees its motion, except with `reads_places`: then a binding, a
+handler or an anchor to a sibling uses a place, as the compiler finds.
 
 ### Partial presentation
 

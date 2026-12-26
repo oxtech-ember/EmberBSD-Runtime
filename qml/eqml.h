@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define EQML_SCENE_ABI 10
+#define EQML_SCENE_ABI 11
 
 enum {
 	EQML_HCENTER = 1,

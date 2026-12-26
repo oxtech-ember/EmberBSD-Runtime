@@ -1717,6 +1717,37 @@ hold_timeout(const struct eqml_ui *ui, uint64_t now)
 	return elapsed >= hold ? 0 : (int)(hold - elapsed);
 }
 
+/* Nobody sees the motion of a hidden node, and its value depends only on the
+ * time. Thus it needs no ticks until it is visible again. */
+static int
+track_shows(const struct eqml_ui *ui, const struct eqml_track *t)
+{
+	int node = (int)t->node;
+
+	if (ui->program->reads_places)
+		return 1;
+	while (node >= 0 && !ui->places[node].hidden)
+		node = ui->program->nodes[node].parent;
+	return node < 0;
+}
+
+/* The last tick has given their last values to the tracks that are over. */
+static int
+tracks_move(const struct eqml_ui *ui)
+{
+	for (size_t i = 0; i < ui->program->track_count; i++) {
+		const struct eqml_track *t = &ui->program->tracks[i];
+		uint64_t period = 0;
+
+		for (size_t k = 0; k < t->key_count; k++)
+			period += t->keys[k].duration;
+		if ((t->loops == 0 || (ui->now - ui->track_start) / period <
+		    t->loops) && track_shows(ui, t))
+			return 1;
+	}
+	return 0;
+}
+
 int
 eqml_ui_timeout(const struct eqml_ui *ui, uint64_t now)
 {
@@ -1739,9 +1770,10 @@ eqml_ui_timeout(const struct eqml_ui *ui, uint64_t now)
 		if (timeout < 0 || delay < timeout)
 			timeout = delay;
 	}
-	if (ui->program->track_count != 0 && !ui->tracks_done) {
-		if (!ui->tracks_started)
-			return 0;
+	if (ui->program->track_count != 0 && !ui->tracks_done &&
+	    !ui->tracks_started)
+		return 0;
+	if (!ui->tracks_done && tracks_move(ui)) {
 		sampled = ui->now - ui->track_start;
 		next = sampled - sampled % FRAME_MS + FRAME_MS;
 		elapsed = now - ui->track_start;
@@ -1930,7 +1962,7 @@ advance_tracks(struct eqml_ui *ui)
 			value = 255 - (value < 0 ? 0 : value > 255 ? 255 : value);
 			if (value != p->local_transparency) {
 				p->local_transparency = (uint8_t)value;
-				changed = 1;
+				changed |= track_shows(ui, t);
 			}
 		} else {
 			int32_t *coordinate = t->axis == EQML_AXIS_X ?
@@ -1938,7 +1970,7 @@ advance_tracks(struct eqml_ui *ui)
 
 			if (value != *coordinate) {
 				*coordinate = value;
-				changed = 1;
+				changed |= track_shows(ui, t);
 			}
 		}
 	}

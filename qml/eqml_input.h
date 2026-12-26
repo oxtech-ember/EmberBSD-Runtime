@@ -164,6 +164,9 @@ struct eqml_program {
 	size_t int_count;
 	/* Compute the bindings that use something from this mask. */
 	int (*update)(struct eqml_ui *, unsigned int);
+	/* Set if a binding, a handler or an anchor to a sibling uses a place.
+	 * The tracks of hidden nodes then go on, as in Qt. */
+	int reads_places;
 };
 #define EQML_USES_START 1U	/* only before the first picture */
 #define EQML_USES_PRESS 2U

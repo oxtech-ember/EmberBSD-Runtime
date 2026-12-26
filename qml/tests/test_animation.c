@@ -172,6 +172,41 @@ declared_tracks(void)
 	assert(eqml_ui_tick(ui, 5000 + UINT64_C(230) * 10000000 + 190) == 0);
 	eqml_ui_destroy(ui);
 
+	/* A hidden node and its children need no ticks, and then they are where
+	 * the time puts them. */
+	ui = eqml_ui_create(&view, NULL, NULL);
+	assert(ui != NULL && eqml_ui_tick(ui, 1000) == 1);
+	assert(eqml_ui_set_visible(ui, 0, 0) == 0);
+	assert(eqml_ui_timeout(ui, 1000) == -1 && eqml_ui_tick(ui, 1050) == 0);
+	assert(eqml_ui_set_visible(ui, 0, 1) == 0 && eqml_ui_timeout(ui, 1050) == 14);
+	assert(eqml_ui_set_visible(ui, 1, 0) == 0 && eqml_ui_timeout(ui, 9999) == -1);
+	assert(eqml_ui_set_visible(ui, 1, 1) == 0);
+	assert(eqml_ui_tick(ui, 1000 + 230 * 20 + 50) == 1 && x(ui) == 60);
+	eqml_ui_destroy(ui);
+
+	/* A binding can follow a hidden node. */
+	animated.reads_places = 1;
+	ui = eqml_ui_create(&view, NULL, NULL);
+	assert(ui != NULL && eqml_ui_tick(ui, 1000) == 1);
+	assert(eqml_ui_set_visible(ui, 0, 0) == 0 && eqml_ui_timeout(ui, 1000) == 16);
+	assert(eqml_ui_tick(ui, 1050) == 1);
+	assert(eqml_ui_coordinate(ui, 1, EQML_AXIS_X) == 50);
+	eqml_ui_destroy(ui);
+	animated.reads_places = 0;
+
+	/* A hidden finite track does not keep a visible one that is over. */
+	tracks[0].loops = 1;
+	tracks[1].node = 2;
+	ui = eqml_ui_create(&view, NULL, NULL);
+	assert(ui != NULL && eqml_ui_set_visible(ui, 2, 0) == 0);
+	assert(eqml_ui_tick(ui, 1000) == 0 && eqml_ui_timeout(ui, 1000) == 16);
+	tracks[1].loops = 0;
+	assert(eqml_ui_tick(ui, 1230) == 1 && eqml_ui_timeout(ui, 1230) == -1);
+	eqml_ui_destroy(ui);
+	tracks[0].loops = 0;
+	tracks[1].loops = 2;
+	tracks[1].node = 1;
+
 	/* Finite tracks end with their last value and need no more ticks. */
 	tracks[0].loops = 1;
 	ui = eqml_ui_create(&view, NULL, NULL);
