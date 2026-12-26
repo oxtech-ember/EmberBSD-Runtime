@@ -53,6 +53,12 @@ struct placement {
 	uint8_t changed, text_set;
 };
 
+/* The text of a slot. NULL is an empty one. */
+struct slot {
+	char *text;
+	size_t room;
+};
+
 struct animation {
 	struct animation *next;
 	int32_t *coordinate;
@@ -69,7 +75,7 @@ struct eqml_ui {
 	size_t damage_count;
 	struct eqml_item *items;
 	struct placement *places;
-	char (*strings)[EQML_STRING_CAP];
+	struct slot *strings;
 	void (*logger)(void *, const char *);
 	void *cookie;
 	void (*signal_handler)(void *, const char *);
@@ -123,6 +129,14 @@ valid_index(const struct eqml_ui *ui, int index)
 	return index >= 0 && (size_t)index < ui->program->node_count;
 }
 
+/* The compiler can remove a memset() before free(). */
+static void
+wipe(volatile char *text, size_t size)
+{
+	while (size-- > 0)
+		*text++ = 0;
+}
+
 static int
 check_text(const char *src, size_t limit, size_t *length)
 {
@@ -162,6 +176,39 @@ copy_text(char *dest, const char *src)
 	return 0;
 }
 
+static const char *
+slot_text(const struct eqml_ui *ui, size_t slot)
+{
+	return ui->strings[slot].text != NULL ? ui->strings[slot].text : "";
+}
+
+/* Copy a text into a slot. Nothing stays of the old one, which can be a
+ * password. The new text can be a part of the old one. */
+static int
+fill_slot(struct slot *slot, const char *text)
+{
+	size_t length;
+
+	if (check_text(text, TEXT_LIMIT, &length) == -1)
+		return -1;
+	if (length < slot->room) {
+		memmove(slot->text, text, length + 1);
+		memset(slot->text + length + 1, 0, slot->room - length - 1);
+	} else {
+		const size_t room = (length + 32) & ~(size_t)31;
+		char *copy = calloc(1, room);
+
+		if (copy == NULL)
+			return -1;
+		memcpy(copy, text, length);
+		if (slot->text != NULL)
+			wipe(slot->text, slot->room);
+		free(slot->text);
+		*slot = (struct slot){ copy, room };
+	}
+	return 0;
+}
+
 /* A wrong or too long translation does not stop the UI: show the source. */
 static const char *
 initial_text(const struct eqml_node *node)
@@ -172,9 +219,7 @@ initial_text(const struct eqml_node *node)
 	if (node->context == NULL)
 		return node->text != NULL ? node->text : "";
 	text = eqml_translate(node->context, node->text, node->disambiguation);
-	/* Only a text in a slot is short. */
-	return check_text(text, node->text_slot < 0 ? TEXT_LIMIT :
-	    EQML_STRING_CAP, &length) == 0 ? text : node->text;
+	return check_text(text, TEXT_LIMIT, &length) == 0 ? text : node->text;
 }
 
 static const char *
@@ -185,7 +230,7 @@ label(const struct eqml_ui *ui, size_t index)
 	if (ui->places[index].label != NULL)
 		return ui->places[index].label;
 	if (node->text_slot >= 0)
-		return ui->strings[node->text_slot];
+		return slot_text(ui, (size_t)node->text_slot);
 	return initial_text(node);
 }
 
@@ -195,10 +240,15 @@ node_text(const struct eqml_ui *ui, size_t index)
 	const struct eqml_node *n = &ui->program->nodes[index];
 	const struct placement *p = &ui->places[index];
 
+	struct eqml_layout layout = n->layout;
+
+	/* A binding can change the width. */
+	if (p->own_width != n->width)
+		layout.width = p->own_width;
 	return (struct eqml_text){ .binding = -1, .x = p->x, .y = p->y,
 	    .prefix = p->text, .pixel_size = n->pixel_size,
 	    .glyph_width = (uint8_t)((n->pixel_size + 1) / 2),
-	    .color = p->color, .layout = n->layout,
+	    .color = p->color, .layout = layout,
 	    .shape_width = p->text_width, .shape_height = p->text_height };
 }
 
@@ -224,7 +274,61 @@ measure_text(struct eqml_ui *ui, size_t index)
 static int
 is_positioner(enum eqml_node_kind kind)
 {
-	return kind == EQML_NODE_COLUMN || kind == EQML_NODE_ROW;
+	return kind == EQML_NODE_COLUMN || kind == EQML_NODE_ROW ||
+	    kind == EQML_NODE_GRID;
+}
+
+/* As in Qt, a child without a size takes no place. */
+static int
+takes_place(const struct placement *p)
+{
+	return !p->hidden && p->width > 0 && p->height > 0;
+}
+
+/* Find the size of a grid, and with "put" also the places in it. */
+static void
+lay_grid(struct eqml_ui *ui, size_t grid, int put)
+{
+	const struct eqml_node *nodes = ui->program->nodes;
+	const size_t columns = nodes[grid].columns;
+	const int64_t spacing = nodes[grid].spacing;
+	const size_t end = ui->places[grid].below != 0 ?
+	    grid + ui->places[grid].below + 1 : ui->program->node_count;
+	int32_t widths[EQML_GRID_COLUMNS] = { 0 }, high = 0;
+	int64_t x = 0, y = 0;
+	size_t count = 0, i;
+
+	for (i = grid + 1; i < end; i++) {
+		const struct placement *p = &ui->places[i];
+
+		if (nodes[i].parent != (int)grid || !takes_place(p))
+			continue;
+		if (p->width > widths[count % columns])
+			widths[count % columns] = p->width;
+		count++;
+	}
+	/* Qt counts one empty column after a row that is not full. */
+	for (i = 0; i < columns && i <= count && count != 0; i++)
+		x += widths[i] + (i != 0 ? spacing : 0);
+	ui->places[grid].width = narrow(x);
+	for (x = 0, count = 0, i = grid + 1; i < end; i++) {
+		struct placement *p = &ui->places[i];
+
+		if (nodes[i].parent != (int)grid || !takes_place(p))
+			continue;
+		if (count != 0 && count % columns == 0) {
+			y += high + spacing;
+			x = high = 0;
+		}
+		if (put) {
+			p->local_x = narrow(x);
+			p->local_y = narrow(y);
+		}
+		if (p->height > high)
+			high = p->height;
+		x += widths[count++ % columns] + spacing;
+	}
+	ui->places[grid].height = narrow(y + high);
 }
 
 static int32_t
@@ -263,6 +367,8 @@ lay_out(struct eqml_ui *ui)
 				p->width = p->text_width;
 			if (p->height == 0)
 				p->height = p->text_height;
+		} else if (n->kind == EQML_NODE_GRID) {
+			lay_grid(ui, i, 0);
 		} else if (is_positioner(n->kind)) {
 			row = n->kind == EQML_NODE_ROW;
 			if (p->count > 1)
@@ -274,7 +380,7 @@ lay_out(struct eqml_ui *ui)
 		if (n->parent >= 0)
 			parent = &ui->places[n->parent];
 		if (parent == NULL || !is_positioner(nodes[n->parent].kind) ||
-		    p->hidden || p->width <= 0 || p->height <= 0)
+		    !takes_place(p))
 			continue;
 		row = nodes[n->parent].kind == EQML_NODE_ROW;
 		parent->count++;
@@ -300,14 +406,17 @@ lay_out(struct eqml_ui *ui)
 		struct placement *at = &ui->places[nodes[i].parent];
 		const int row = parent->kind == EQML_NODE_ROW;
 
-		if (!is_positioner(parent->kind) || p->hidden ||
-		    p->width <= 0 || p->height <= 0)
+		if (ui->program->nodes[i].kind == EQML_NODE_GRID)
+			lay_grid(ui, i, 1);
+		if (!is_positioner(parent->kind) ||
+		    parent->kind == EQML_NODE_GRID || !takes_place(p))
 			continue;
 		*(row ? &p->local_x : &p->local_y) = at->length;
 		at->length = narrow((int64_t)at->length + parent->spacing +
 		    (row ? p->width : p->height));
 	}
 	ui->layout_stale = 0;
+	ui->uses |= EQML_USES_GEOMETRY;
 	return 0;
 }
 
@@ -617,8 +726,9 @@ settle(struct eqml_ui *ui)
 		}
 		return 0;
 	}
-	/* A binding can move the content of a flickable, and the bar follows. */
-	for (int step = 0; step < 4 && (ui->uses != 0 || ui->stale); step++) {
+	/* A binding can move the content of a flickable, and the bar follows. As in
+	 * Qt, bindings that need their own result get a message and stop. */
+	for (int step = 0; step < 8 && (ui->uses != 0 || ui->stale); step++) {
 		const unsigned int uses = ui->uses;
 
 		ui->uses = 0;
@@ -638,6 +748,10 @@ settle(struct eqml_ui *ui)
 				return -1;
 			leave_hidden(ui);
 		}
+	}
+	if (ui->uses != 0) {
+		ui->uses = 0;
+		eqml_ui_log(ui, "Binding loop detected");
 	}
 	return 0;
 }
@@ -863,12 +977,14 @@ eqml_ui_create(const struct eqml_scene *scene,
 	ui->frame.items = ui->items;
 	for (i = 0; pg->texts != NULL && i < pg->string_count; i++)
 		if (pg->texts[i] != NULL &&
-		    copy_text(ui->strings[i], pg->texts[i]) == -1)
+		    fill_slot(&ui->strings[i], pg->texts[i]) == -1)
 			goto fail;
 	for (i = 0; i < pg->node_count; i++) {
 		const struct eqml_node *n = &pg->nodes[i];
 		if ((i == 0 ? n->parent != -1 : n->parent < 0 || (size_t)n->parent >= i) ||
-		    n->kind > EQML_NODE_FLICKABLE ||
+		    n->kind > EQML_NODE_GRID ||
+		    (n->kind == EQML_NODE_GRID && (n->columns == 0 ||
+		    n->columns > EQML_GRID_COLUMNS)) ||
 		    (n->kind == EQML_NODE_FLICKABLE && n->content != -1 &&
 		    !valid_index(ui, n->content)) ||
 		    (n->kind == EQML_NODE_IMAGE && (!eqml_bitmap_valid(n->bitmap) ||
@@ -897,7 +1013,7 @@ eqml_ui_create(const struct eqml_scene *scene,
 		ui->places[i].shown.transparency = 255;
 		if (n->kind == EQML_NODE_TEXT && n->text != NULL &&
 		    (n->text_slot < 0 ? check_text(initial_text(n), TEXT_LIMIT,
-		    &length) : copy_text(ui->strings[n->text_slot],
+		    &length) : fill_slot(&ui->strings[n->text_slot],
 		    initial_text(n))) == -1)
 			goto fail;
 	}
@@ -939,6 +1055,12 @@ eqml_ui_destroy(struct eqml_ui *ui)
 		remove_animation(&ui->animations);
 	free(ui->places);
 	free(ui->items);
+	for (size_t i = 0; ui->strings != NULL &&
+	    i < ui->program->string_count; i++) {
+		if (ui->strings[i].text != NULL)
+			wipe(ui->strings[i].text, ui->strings[i].room);
+		free(ui->strings[i].text);
+	}
 	free(ui->strings);
 	free(ui->ints);
 	free(ui);
@@ -1104,18 +1226,45 @@ eqml_ui_set_size(struct eqml_ui *ui, size_t node, uint16_t width,
 	struct placement *p;
 
 	if (ui == NULL || node >= ui->program->node_count ||
-	    (ui->program->nodes[node].kind != EQML_NODE_RECT &&
-	    ui->program->nodes[node].kind != EQML_NODE_ITEM &&
-	    ui->program->nodes[node].kind != EQML_NODE_AREA))
+	    (ui->program->nodes[node].kind == EQML_NODE_TEXT && height != 0) ||
+	    is_positioner(ui->program->nodes[node].kind) ||
+	    ui->program->nodes[node].kind == EQML_NODE_IMAGE)
 		return invalid();
 	p = &ui->places[node];
 	if (p->own_width == width && p->own_height == height)
 		return 0;
 	p->own_width = width;
 	p->own_height = height;
+	/* The lines of a text can break at other places. */
+	p->text_height = 0;
+	p->changed = 1;
 	resize_nodes(ui);
 	ui->recheck_pointer = ui->pointer_present;
 	return 0;
+}
+
+static int32_t
+present_size(struct eqml_ui *ui, size_t node, int high)
+{
+	if (ui == NULL || node >= ui->program->node_count) {
+		errno = EINVAL;
+		return 0;
+	}
+	if (settle(ui) == -1)
+		return 0;
+	return high ? ui->places[node].height : ui->places[node].width;
+}
+
+int32_t
+eqml_ui_width(struct eqml_ui *ui, size_t node)
+{
+	return present_size(ui, node, 0);
+}
+
+int32_t
+eqml_ui_height(struct eqml_ui *ui, size_t node)
+{
+	return present_size(ui, node, 1);
 }
 
 int
@@ -1170,7 +1319,7 @@ eqml_ui_set_int(struct eqml_ui *ui, size_t index, int32_t value)
 		return invalid();
 	if (ui->ints[index] != value) {
 		ui->ints[index] = value;
-		ui->uses |= EQML_USES_PROPERTY;
+		ui->uses |= EQML_USES_VALUE(index);
 	}
 	return 0;
 }
@@ -1281,7 +1430,7 @@ eqml_ui_string(const struct eqml_ui *ui, size_t slot)
 		errno = EINVAL;
 		return NULL;
 	}
-	return ui->strings[slot];
+	return slot_text(ui, slot);
 }
 
 static int
@@ -1289,16 +1438,16 @@ set_string(struct eqml_ui *ui, size_t slot, const char *value)
 {
 	size_t i;
 
-	if (strcmp(ui->strings[slot], value) == 0)
+	if (strcmp(slot_text(ui, slot), value) == 0)
 		return 0;
 	if (ui->notifying >= 16) {
 		errno = ELOOP;
 		return -1;
 	}
-	if (copy_text(ui->strings[slot], value) == -1)
+	if (fill_slot(&ui->strings[slot], value) == -1)
 		return -1;
 	/* A binding can use the text, too. */
-	ui->uses |= EQML_USES_PROPERTY;
+	ui->uses |= EQML_USES_VALUE(slot);
 	for (i = 0; i < ui->program->node_count; ++i) {
 		if (ui->program->nodes[i].kind != EQML_NODE_TEXT ||
 		    ui->program->nodes[i].text_slot != (int)slot)
@@ -1331,14 +1480,15 @@ set_string(struct eqml_ui *ui, size_t slot, const char *value)
 int
 eqml_ui_set(struct eqml_ui *ui, size_t slot, const char *value)
 {
-	size_t i;
+	size_t i, length;
 
 	if (ui == NULL || slot >= ui->program->string_count || value == NULL)
 		return invalid();
-	if (copy_text(NULL, value) == -1)
+	if (check_text(value, TEXT_LIMIT, &length) == -1)
 		return -1;
-	/* An assignment ends the binding of the text to its qsTr(). */
-	for (i = 0; i < ui->program->node_count; ++i)
+	/* An assignment ends the binding of the text to its qsTr(). What update()
+	 * sets has another binding, but not what a handler sets during it. */
+	for (i = 0; (!ui->updating || ui->notifying != 0) && i < ui->program->node_count; ++i)
 		if (ui->program->nodes[i].kind == EQML_NODE_TEXT &&
 		    ui->program->nodes[i].text_slot == (int)slot)
 			ui->places[i].text_set = 1;
@@ -1367,6 +1517,17 @@ eqml_ui_retranslate(struct eqml_ui *ui)
 	resize_nodes(ui);
 	full_damage(ui);
 	return settle(ui);
+}
+
+int
+eqml_ui_set_language(struct eqml_ui *ui, const char *name)
+{
+	if (ui == NULL || name == NULL)
+		return invalid();
+	if (strcmp(name, eqml_language()) == 0)
+		return 0;
+	eqml_select_language(name);
+	return eqml_ui_retranslate(ui);
 }
 
 void

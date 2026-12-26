@@ -10,15 +10,25 @@
 
 /* In the order of source, context and disambiguation. */
 static const struct eqml_message messages[] = {
-	{ "Main", "Off", NULL }, { "Main", "Off", "lamp" },
-	{ "Other", "Off", NULL }, { "Main", "Start", NULL }
+	{ "Main", "%n files", NULL, 0 }, { "Main", "%n keys", NULL, 1 },
+	{ "Main", "Off", NULL, 0 }, { "Main", "Off", "lamp", 0 },
+	{ "Other", "Off", NULL, 0 }, { "Main", "Start", NULL, 0 }
 };
-static const char *const russian[] = { "Нет", "Погашена", NULL, "Старт" };
-static const char *const wrong[] = { "a\tb", "a\tb", "a\tb", "a\tb" };
-static const struct eqml_language languages[] = { { "ru", russian },
-	{ "xx", wrong } };
+static const char *const russian[] = { "%n ф.",
+	"%n ключ\0%n ключа\0%n ключей, да, %n", "Нет", "Погашена", NULL, "Старт" };
+static const char *const wrong[] = { "a\tb", "a\tb", "a\tb", "a\tb", "a\tb", "a\tb" };
+
+static unsigned int
+russian_form(uint32_t n)
+{
+	return n % 10 == 1 && n % 100 != 11 ? 0 : n % 10 >= 2 &&
+	    n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 1 : 2;
+}
+
+static const struct eqml_language languages[] = {
+	{ "ru", russian, russian_form }, { "xx", wrong, NULL } };
 static const struct eqml_translations translations = {
-	messages, 4, languages, 2
+	messages, 6, languages, 2
 };
 
 static const struct eqml_node nodes[] = {
@@ -77,6 +87,80 @@ test_static(void)
 	assert(pixels[4][18] == 0 && pixels[4][20] == 0xffff);
 }
 
+static void
+test_count(void)
+{
+	static const struct { int32_t n; const char *text; } want[] = {
+		{ 1, "1 ключ" }, { 3, "3 ключа" }, { 11, "11 ключей, да, 11" },
+		{ -22, "-22 ключа" }, { INT32_MIN, "-2147483648 ключей, да, "
+		    "-2147483648" }
+	};
+	char text[64];
+
+	for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+		assert(eqml_translate_count(text, sizeof(text), "Main",
+		    "%n keys", NULL, want[i].n) == 0);
+		assert(strcmp(text, want[i].text) == 0);
+	}
+	/* This one has no forms. */
+	assert(eqml_translate_count(text, sizeof(text), "Main", "%n files",
+	    "unknown", 5) == 0 && strcmp(text, "5 ф.") == 0);
+	assert(eqml_translate_count(text, 8, "Main", "%n keys", NULL,
+	    1) == -1 && errno == E2BIG);
+	assert(eqml_translate_count(text, sizeof(text), "Main", "50% %n%",
+	    NULL, 7) == 0 && strcmp(text, "50% 7%") == 0);
+	assert(strcmp(eqml_language(), "ru") == 0);
+	assert(eqml_set_language(&translations, NULL) == 0);
+	assert(eqml_translate_count(text, sizeof(text), "Main", "%n keys",
+	    NULL, 3) == 0 && strcmp(text, "3 keys") == 0);
+	/* As Qt.uiLanguage: one without translations shows the sources. */
+	eqml_select_language("ru");
+	assert(strcmp(eqml_translate("Main", "Off", NULL), "Нет") == 0);
+	eqml_select_language("de");
+	assert(strcmp(eqml_language(), "de") == 0);
+	assert(strcmp(eqml_translate("Main", "Off", NULL), "Off") == 0);
+	assert(eqml_set_language(&translations, "ru") == 0);
+}
+
+/* A handler assigns a text while a binding changes another one. */
+static int
+number_text(struct eqml_ui *ui, unsigned int uses)
+{
+	return (uses & EQML_USES_VALUE(0)) == 0 ? 0 :
+	    eqml_ui_set(ui, 1, eqml_ui_int(ui, 0) == 0 ? "0" : "1");
+}
+
+static int
+assign(struct eqml_ui *ui, size_t node, enum eqml_signal signal,
+    const struct eqml_mouse *mouse)
+{
+	(void)signal;
+	(void)mouse;
+	return node == 3 && eqml_ui_int(ui, 0) == 1 ?
+	    eqml_ui_set(ui, 0, "Changed") : 0;
+}
+
+static void
+test_assignment_in_a_binding(void)
+{
+	static const int32_t ints[] = { 0 };
+	const struct eqml_node with_number[] = { nodes[0], nodes[1], nodes[2],
+		{ .kind = EQML_NODE_TEXT, .pixel_size = 14, .text_slot = 1,
+		    .opacity_area = -1 } };
+	const struct eqml_program p = { .nodes = with_number, .node_count = 4,
+	    .string_count = 2, .handler = assign, .update = number_text,
+	    .ints = ints, .int_count = 1 };
+	const struct eqml_scene s = { .width = 100, .height = 60, .program = &p };
+	struct eqml_ui *ui = eqml_ui_create(&s, NULL, NULL);
+
+	assert(ui != NULL && eqml_ui_frame(ui) != NULL);
+	assert(eqml_ui_set_int(ui, 0, 1) == 0 && eqml_ui_frame(ui) != NULL);
+	assert(strcmp(eqml_ui_string(ui, 0), "Changed") == 0);
+	assert(eqml_ui_retranslate(ui) == 0);
+	assert(strcmp(eqml_ui_string(ui, 0), "Changed") == 0);
+	eqml_ui_destroy(ui);
+}
+
 int
 main(void)
 {
@@ -108,13 +192,14 @@ main(void)
 	assert(strcmp(eqml_translate("Other", "Off", NULL), "Off") == 0);
 	assert(strcmp(eqml_translate("Main", "None", NULL), "None") == 0);
 
+	test_count();
+
 	/* A UI starts in the language, and can change it later. */
 	ui = eqml_ui_create(&scene, NULL, NULL);
 	assert(ui != NULL);
 	assert(strcmp(eqml_ui_string(ui, 0), "Погашена") == 0);
 	assert(strcmp(eqml_ui_frame(ui)->items[1].data.text.prefix, "Старт") == 0);
-	assert(eqml_set_language(NULL, NULL) == 0);
-	assert(eqml_ui_retranslate(ui) == 0);
+	assert(eqml_ui_set_language(ui, "") == 0);
 	assert(strcmp(eqml_ui_string(ui, 0), "Off") == 0);
 	assert(strcmp(eqml_ui_frame(ui)->items[1].data.text.prefix, "Start") == 0);
 	/* A label cannot have a tab, so the source stays. */
@@ -129,6 +214,7 @@ main(void)
 	assert(strcmp(eqml_ui_string(ui, 0), "Off") == 0);
 	eqml_ui_destroy(ui);
 
+	test_assignment_in_a_binding();
 	test_static();
 	return 0;
 }

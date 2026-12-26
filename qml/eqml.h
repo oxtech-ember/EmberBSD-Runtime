@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define EQML_SCENE_ABI 8
+#define EQML_SCENE_ABI 9
 
 enum {
 	EQML_HCENTER = 1,
@@ -78,14 +78,20 @@ struct eqml_text {
 
 /* The translations of a program, which the SDK makes from the TS files of Qt
  * Linguist. The messages are in the order of the bytes of source, context and
- * disambiguation. A language has a text for each of them, or NULL. */
+ * disambiguation. A language has a text for each of them, or NULL. A message
+ * with an id has the id as its source and the context "". */
 struct eqml_message {
 	const char *context, *source;
 	const char *disambiguation; /* or NULL */
+	/* Each language that has form() has all forms of this message, one after
+	 * the other, each with its zero at the end. */
+	unsigned char counted;
 };
 struct eqml_language {
 	const char *name; /* of the TS file, for example "ru" */
 	const char *const *texts;
+	/* The form of a counted message for a number, or NULL. */
+	unsigned int (*form)(uint32_t);
 };
 struct eqml_translations {
 	const struct eqml_message *messages;
@@ -98,6 +104,11 @@ struct eqml_translations {
  * The program borrows the translations. Return 0, or -1 with errno set if they
  * do not have the language. Use eqml_ui_retranslate() for each running UI. */
 int eqml_set_language(const struct eqml_translations *, const char *name);
+/* As Qt.uiLanguage: the name that was selected last, or "". The second function
+ * selects one in the translations of the last eqml_set_language(), and the
+ * source texts if they do not have it. */
+const char *eqml_language(void);
+void eqml_select_language(const char *name);
 /* As QCoreApplication::translate(): return the text in the selected language,
  * or the source. A text with an unknown disambiguation is the one without it. */
 #if defined(__GNUC__)
@@ -105,6 +116,10 @@ __attribute__((format_arg(2)))	/* so that the compiler checks printf() */
 #endif
 const char *eqml_translate(const char *context, const char *source,
     const char *disambiguation);
+/* As qsTr() with a number: take the form for it and put it in place of each %n.
+ * A negative number has the form of the positive one. Return 0, or -1 with errno set if the result does not fit. */
+int eqml_translate_count(char *, size_t, const char *context,
+    const char *source, const char *disambiguation, int32_t number);
 /* Take one letter of a UTF-8 string. Return its size in bytes, or 0 for a wrong
  * sequence or a control character other than a new line. */
 size_t eqml_next_letter(const char *, uint32_t *code);

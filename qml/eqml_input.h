@@ -53,11 +53,11 @@ enum eqml_easing {
 	EQML_IN_BACK, EQML_OUT_BACK, EQML_IN_BOUNCE, EQML_OUT_BOUNCE
 };
 enum eqml_edge { EQML_EDGE_NONE, EQML_EDGE_TOP, EQML_EDGE_BOTTOM };
-/* A column or a row places its visible children and takes their size. A
+/* A column, a row or a grid places its visible children and takes their size. A
  * flickable shows a part of its children, which the finger moves up and down. */
 enum eqml_node_kind { EQML_NODE_RECT, EQML_NODE_TEXT, EQML_NODE_AREA,
 	EQML_NODE_ITEM, EQML_NODE_IMAGE, EQML_NODE_COLUMN, EQML_NODE_ROW,
-	EQML_NODE_FLICKABLE };
+	EQML_NODE_FLICKABLE, EQML_NODE_GRID };
 
 struct eqml_point { int32_t x, y; };
 
@@ -87,7 +87,8 @@ struct eqml_node {
 	uint16_t content_height;
 	uint16_t width, height, color;
 	uint16_t radius;	/* of a rectangle */
-	uint16_t spacing;	/* of a column or a row */
+	uint16_t spacing;	/* of a column, a row or a grid */
+	uint16_t columns;	/* of a grid, up to EQML_GRID_COLUMNS */
 	uint16_t hold_ms;	/* before EQML_PRESS_AND_HOLD, or 0: 800 */
 	uint16_t signals;	/* a bit for each enum eqml_signal */
 	int16_t bottom_margin;
@@ -100,6 +101,8 @@ struct eqml_node {
 	const char *disambiguation;
 	struct eqml_layout layout;	/* of a text */
 };
+
+#define EQML_GRID_COLUMNS 32
 
 /* One step of a track. A pause holds the current value and ignores "to". */
 struct eqml_key {
@@ -162,8 +165,14 @@ struct eqml_program {
 	/* Compute the bindings that use something from this mask. */
 	int (*update)(struct eqml_ui *, unsigned int);
 };
-enum { EQML_USES_PROPERTY = 1, EQML_USES_PRESS = 2, EQML_USES_SCROLL = 4,
-	EQML_USES_LANGUAGE = 8, EQML_USES_ALL = 15 };
+#define EQML_USES_START 1U	/* only before the first picture */
+#define EQML_USES_PRESS 2U
+#define EQML_USES_SCROLL 4U
+#define EQML_USES_LANGUAGE 8U
+#define EQML_USES_GEOMETRY 16U
+/* The property or the slot with this index. Some of them share a bit. */
+#define EQML_USES_VALUE(index) (1U << (5 + (index) % 27))
+#define EQML_USES_ALL UINT32_MAX
 
 /* Immutable compiled input is borrowed for the lifetime of the instance.
  * The caller presents the borrowed flat frame before its next UI update.
@@ -197,7 +206,11 @@ int eqml_ui_visible(struct eqml_ui *, size_t);
 int eqml_ui_set_visible(struct eqml_ui *, size_t, int);
 int eqml_ui_contains_press(struct eqml_ui *, size_t);
 int eqml_ui_pressed(struct eqml_ui *, size_t);
-/* The size of a rectangle, an item or an area, and the color of a rectangle or
+/* The present size of a node. */
+int32_t eqml_ui_width(struct eqml_ui *, size_t);
+int32_t eqml_ui_height(struct eqml_ui *, size_t);
+/* The size of a rectangle, an item, an area or a flickable, or the width of a
+ * text, where zero is that of its longest line. The color of a rectangle or
  * a text. */
 int eqml_ui_set_size(struct eqml_ui *, size_t, uint16_t width, uint16_t height);
 int eqml_ui_set_color(struct eqml_ui *, size_t, uint16_t);
@@ -218,12 +231,15 @@ int32_t eqml_ui_bar_height(struct eqml_ui *, size_t, int32_t length);
 /* The movement in pixels that is not a click any more, as
  * QStyleHints::setStartDragDistance(). It is 10 at first. */
 void eqml_ui_set_drag_distance(struct eqml_ui *, uint16_t);
+/* A text of a slot stays valid until the next one. It has at most 4095 bytes. */
 const char *eqml_ui_string(const struct eqml_ui *, size_t);
 int eqml_string_copy(char dest[EQML_STRING_CAP], const char *src);
 /* As QString::arg(): put the value in all places of the lowest %1 to %99. */
 int eqml_string_arg(char dest[EQML_STRING_CAP], const char *format,
     const char *value);
 int eqml_ui_set(struct eqml_ui *, size_t, const char *);
+/* Select a language as eqml_select_language(), and show it. */
+int eqml_ui_set_language(struct eqml_ui *, const char *);
 /* Show the texts of qsTr() in the language of eqml_set_language(), as
  * QQmlEngine::retranslate(). A text that a handler or the application has set
  * does not change. */

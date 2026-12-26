@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "eqml.h"
@@ -25,7 +26,8 @@ struct text_run {
 };
 
 static const struct eqml_translations *translations;
-static const char *const *translated;
+static const struct eqml_language *translated;
+static char language[32];
 
 int
 eqml_set_language(const struct eqml_translations *t, const char *name)
@@ -33,18 +35,37 @@ eqml_set_language(const struct eqml_translations *t, const char *name)
 	size_t i;
 
 	if (name == NULL) {
+		if (t != NULL)
+			translations = t;
 		translated = NULL;
+		language[0] = '\0';
 		return 0;
 	}
 	for (i = 0; t != NULL && i < t->language_count; i++) {
 		if (strcmp(t->languages[i].name, name) == 0) {
 			translations = t;
-			translated = t->languages[i].texts;
+			translated = &t->languages[i];
+			(void)snprintf(language, sizeof(language), "%s", name);
 			return 0;
 		}
 	}
 	errno = ENOENT;
 	return -1;
+}
+
+const char *
+eqml_language(void)
+{
+	return language;
+}
+
+void
+eqml_select_language(const char *name)
+{
+	if (eqml_set_language(translations, name) == -1) {
+		translated = NULL;
+		(void)snprintf(language, sizeof(language), "%s", name);
+	}
 }
 
 static int
@@ -60,7 +81,8 @@ compare_message(const struct eqml_message *m, const char *context,
 }
 
 static const char *
-find_text(const char *context, const char *source, const char *disambiguation)
+find_text(const char *context, const char *source, const char *disambiguation,
+    int *counted)
 {
 	size_t low = 0, high = translations->message_count;
 
@@ -70,8 +92,10 @@ find_text(const char *context, const char *source, const char *disambiguation)
 		    &translations->messages[middle], context, source,
 		    disambiguation);
 
-		if (order == 0)
-			return translated[middle];
+		if (order == 0) {
+			*counted = translations->messages[middle].counted;
+			return translated->texts[middle];
+		}
 		if (order < 0)
 			high = middle;
 		else
@@ -80,18 +104,66 @@ find_text(const char *context, const char *source, const char *disambiguation)
 	return NULL;
 }
 
+static const char *
+translate(const char *context, const char *source, const char *disambiguation,
+    int *counted)
+{
+	const char *text;
+
+	*counted = 0;
+	if (translated == NULL || context == NULL || source == NULL)
+		return source;
+	text = find_text(context, source, disambiguation, counted);
+	if (text == NULL && disambiguation != NULL)
+		text = find_text(context, source, NULL, counted);
+	if (text != NULL)
+		return text;
+	*counted = 0;
+	return source;
+}
+
 const char *
 eqml_translate(const char *context, const char *source,
     const char *disambiguation)
 {
-	const char *text;
+	int counted;
 
-	if (translated == NULL || context == NULL || source == NULL)
-		return source;
-	text = find_text(context, source, disambiguation);
-	if (text == NULL && disambiguation != NULL)
-		text = find_text(context, source, NULL);
-	return text != NULL ? text : source;
+	return translate(context, source, disambiguation, &counted);
+}
+
+int
+eqml_translate_count(char *to, size_t size, const char *context,
+    const char *source, const char *disambiguation, int32_t number)
+{
+	int counted;
+	const char *text = translate(context, source, disambiguation, &counted);
+	const uint32_t count = number < 0 ? 0U - (uint32_t)number :
+	    (uint32_t)number;
+	size_t used = 0;
+
+	if (counted && translated->form != NULL)
+		for (unsigned int form = translated->form(count); form > 0; form--)
+			text += strlen(text) + 1;
+	while (*text != '\0') {
+		char digits[12] = { *text, '\0' };
+		size_t length;
+
+		if (text[0] == '%' && text[1] == 'n') {
+			(void)snprintf(digits, sizeof(digits), "%ld",
+			    (long)number);
+			text++;
+		}
+		text++;
+		length = strlen(digits);
+		if (used + length >= size) {
+			errno = E2BIG;
+			return -1;
+		}
+		memcpy(to + used, digits, length);
+		used += length;
+	}
+	to[used] = '\0';
+	return 0;
 }
 
 size_t

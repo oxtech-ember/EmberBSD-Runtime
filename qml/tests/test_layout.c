@@ -41,9 +41,11 @@ static int
 update(struct eqml_ui *ui, unsigned int uses)
 {
 	updates++;
-	if ((uses & EQML_USES_PROPERTY) && (eqml_ui_set_size(ui, SECOND, 80,
-	    (uint16_t)(20 + 10 * eqml_ui_int(ui, 0))) == -1 ||
-	    eqml_ui_set_visible(ui, THIRD, eqml_ui_int(ui, 1)) == -1))
+	if ((uses & EQML_USES_VALUE(0)) && eqml_ui_set_size(ui, SECOND, 80,
+	    (uint16_t)(20 + 10 * eqml_ui_int(ui, 0))) == -1)
+		return -1;
+	if ((uses & EQML_USES_VALUE(1)) &&
+	    eqml_ui_set_visible(ui, THIRD, eqml_ui_int(ui, 1)) == -1)
 		return -1;
 	if ((uses & EQML_USES_PRESS) && eqml_ui_set_color(ui, FIRST,
 	    eqml_ui_contains_press(ui, FIRST_AREA) ? 0xffff : 0x1111) == -1)
@@ -381,10 +383,10 @@ shorten(struct eqml_ui *ui, unsigned int uses)
 {
 	if (hide_first && eqml_ui_set_visible(ui, FIRST, 0) == -1)
 		return -1;
-	if ((uses & EQML_USES_PROPERTY) && eqml_ui_set_visible(ui, THIRD,
+	if ((uses & EQML_USES_VALUE(1)) && eqml_ui_set_visible(ui, THIRD,
 	    eqml_ui_int(ui, 1)) == -1)
 		return -1;
-	if ((uses & (EQML_USES_PROPERTY | EQML_USES_SCROLL)) &&
+	if ((uses & (EQML_USES_VALUE(1) | EQML_USES_SCROLL)) &&
 	    eqml_ui_set_coordinate(ui, ROW, EQML_AXIS_X,
 	    eqml_ui_content_y(ui, LIST), 0) == -1)
 		return -1;
@@ -424,6 +426,122 @@ test_nested_question(void)
 	eqml_ui_destroy(ui);
 }
 
+/* A binding that changes its own result gets one message and stops. */
+static int loops;
+
+static int
+turn(struct eqml_ui *ui, unsigned int uses)
+{
+	return (uses & (EQML_USES_GEOMETRY | EQML_USES_START)) == 0 ? 0 :
+	    eqml_ui_set_visible(ui, THIRD, !eqml_ui_visible(ui, THIRD));
+}
+
+static void
+count_loop(void *cookie, const char *text)
+{
+	(void)cookie;
+	loops += strcmp(text, "Binding loop detected") == 0;
+}
+
+static void
+test_binding_loop(void)
+{
+	struct eqml_program endless = program;
+	const struct eqml_scene scene_of_it = { .width = SIDE, .height = SIDE,
+	    .program = &endless };
+	struct eqml_ui *ui;
+
+	endless.update = turn;
+	ui = eqml_ui_create(&scene_of_it, count_loop, NULL);
+	assert(ui != NULL && eqml_ui_frame(ui) != NULL && loops > 0);
+	loops = 0;
+	assert(eqml_ui_tick(ui, 0) == 0 && eqml_ui_timeout(ui, 0) != 0);
+	assert(eqml_ui_frame(ui) != NULL && loops == 0);
+	eqml_ui_destroy(ui);
+}
+
+/* A grid of three columns with a hidden child, and what follows its size. */
+enum { G_ROOT, GRID, A, B, B_INNER, C, D, LABEL, FOLLOWS, G_NODES };
+
+static int
+follow(struct eqml_ui *ui, unsigned int uses)
+{
+	if ((uses & EQML_USES_GEOMETRY) && (eqml_ui_set_size(ui, FOLLOWS,
+	    eqml_extent(eqml_ui_width(ui, GRID)),
+	    eqml_extent(eqml_ui_height(ui, LABEL))) == -1 ||
+	    eqml_ui_set_visible(ui, FOLLOWS, eqml_ui_visible(ui, C)) == -1))
+		return -1;
+	return 0;
+}
+
+static void
+test_grid(void)
+{
+	static const struct eqml_node grid[G_NODES] = {
+		[G_ROOT] = { .kind = EQML_NODE_RECT, .parent = -1, .width = SIDE,
+		    .height = SIDE, PLAIN },
+		[GRID] = { .kind = EQML_NODE_GRID, .parent = G_ROOT, .x = 2,
+		    .columns = 3, .spacing = 5, PLAIN },
+		[A] = { .kind = EQML_NODE_RECT, .parent = GRID, .width = 10,
+		    .height = 8, .color = 1, PLAIN },
+		[B] = { .kind = EQML_NODE_ITEM, .parent = GRID, .width = 20,
+		    .height = 4, PLAIN },
+		[B_INNER] = { .kind = EQML_NODE_RECT, .parent = B, .width = 20,
+		    .height = 4, .color = 2, PLAIN },
+		[C] = { .kind = EQML_NODE_RECT, .parent = GRID, .width = 6,
+		    .height = 9, .color = 3, PLAIN },
+		[D] = { .kind = EQML_NODE_RECT, .parent = GRID, .width = 14,
+		    .height = 3, .color = 4, PLAIN },
+		[LABEL] = { .kind = EQML_NODE_TEXT, .parent = G_ROOT, .y = 60,
+		    .pixel_size = 8, .opacity_area = -1, .drag_target = -1,
+		    .content = -1, .layout.wrap = EQML_WRAP },
+		[FOLLOWS] = { .kind = EQML_NODE_RECT, .parent = G_ROOT, .y = 40,
+		    .color = 5, PLAIN }
+	};
+	struct eqml_node wrong[G_NODES];
+	struct eqml_program laid = { .nodes = grid, .node_count = G_NODES,
+	    .string_count = 1, .update = follow };
+	const struct eqml_scene grid_scene = { .width = SIDE, .height = SIDE,
+	    .program = &laid };
+	struct eqml_ui *ui = eqml_ui_create(&grid_scene, NULL, NULL);
+	char text[600];
+
+	assert(ui != NULL);
+	check(ui);
+	assert(eqml_ui_map(ui, D, G_ROOT, 0, 0).x == 2);
+	assert(top(ui, D) == 9 + 5 && eqml_ui_width(ui, GRID) == 14 + 20 + 6 + 10);
+	assert(eqml_ui_map(ui, B_INNER, G_ROOT, 0, 0).x == 2 + 14 + 5);
+	assert(eqml_ui_width(ui, FOLLOWS) == 50 && eqml_ui_height(ui, GRID) == 17);
+	/* Now one row is enough. */
+	assert(eqml_ui_set_visible(ui, C, 0) == 0);
+	assert(eqml_ui_map(ui, D, G_ROOT, 0, 0).x == 2 + 10 + 5 + 20 + 5);
+	assert(!eqml_ui_visible(ui, FOLLOWS));
+	check(ui);
+	assert(eqml_ui_set_visible(ui, C, 1) == 0);
+	/* Qt counts an empty column after a short row. */
+	assert(eqml_ui_set_visible(ui, B, 0) == 0);
+	assert(eqml_ui_set_visible(ui, D, 0) == 0);
+	assert(eqml_ui_width(ui, GRID) == 10 + 5 + 6 + 5 + 0);
+	/* A long text breaks at the new width, and a slot forgets the old one. */
+	memset(text, 'x', sizeof(text) - 1);
+	text[sizeof(text) - 1] = '\0';
+	assert(eqml_ui_set(ui, 0, text) == 0);
+	assert(eqml_ui_height(ui, LABEL) == 8);
+	assert(eqml_ui_set_size(ui, LABEL, 45, 0) == 0);
+	assert(eqml_ui_height(ui, FOLLOWS) == 66 * 9 + 8);
+	assert(eqml_ui_set_size(ui, LABEL, 45, 3) == -1 && errno == EINVAL);
+	assert(eqml_ui_set(ui, 0, eqml_ui_string(ui, 0) + 597) == 0);
+	assert(strcmp(eqml_ui_string(ui, 0), "xx") == 0);
+	for (size_t i = 2; i < 600; i++)
+		assert(eqml_ui_string(ui, 0)[i] == '\0');
+	check(ui);
+	eqml_ui_destroy(ui);
+	memcpy(wrong, grid, sizeof(wrong));
+	wrong[GRID].columns = EQML_GRID_COLUMNS + 1;
+	laid.nodes = wrong;
+	assert(eqml_ui_create(&grid_scene, NULL, NULL) == NULL);
+}
+
 static struct eqml_ui *outer_ui;
 
 static void
@@ -461,6 +579,8 @@ main(void)
 	eqml_ui_emit_values(ui, "outer", &(int32_t){ 5 }, 1);
 	test_hidden_drag();
 	test_nested_question();
+	test_binding_loop();
+	test_grid();
 	eqml_ui_destroy(ui);
 
 	memcpy(wrong, nodes, sizeof(wrong));

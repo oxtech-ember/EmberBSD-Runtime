@@ -1,6 +1,6 @@
 # EmberBSD QML scene renderer
 
-This directory implements `EQML_SCENE_ABI 7`, the small target-side runtime
+This directory implements `EQML_SCENE_ABI 9`, the small target-side runtime
 contract for compiled static scenes and opt-in interactive scenes. The SDK compiler owns QML
 parsing and emits a C translation unit defining `const struct eqml_scene
 eqml_app` (or another selected public symbol). Runtime does not parse QML or
@@ -104,8 +104,12 @@ the one of the language that the application selected with
 `eqml_set_language()`, or the label itself. The tables come from the TS files of
 Qt Linguist, see
 [Translations](https://github.com/oxtech-ember/EmberBSD-SDK/blob/main/docs/qml.md#translations).
-The selection is for the full program, and the program sets it from the UI
-thread. `eqml_ui_retranslate()` updates a running UI.
+A label with `context` and an empty name uses an id for its text.
+`eqml_translate_count()` puts a number in place of `%n` and selects the plural
+form. `eqml_language()` gives the selected language, and
+`eqml_select_language()` selects another one of the same tables. The selection
+is for the full program, and the program sets it from the UI thread.
+`eqml_ui_retranslate()` updates a running UI.
 
 ### Compiled images
 
@@ -137,8 +141,8 @@ The compiler emits parent-first node descriptors and C callbacks for the
 supported QML handlers. Link `eqml_input.c` when the scene has a `program`.
 `eqml_ui_create()` allocates one instance, its node placements, draw list and
 string slots. A scene has at most 2048 nodes and 1024 slots. Each slot
-holds up to 255 bytes of UTF-8. The rest of a slot is cleared when its text
-becomes shorter. Destroy the instance with
+holds up to 4095 bytes of UTF-8 and takes only the memory of its text. The old text
+is cleared before the Runtime frees it. Destroy the instance with
 `eqml_ui_destroy()`. It owns neither the input device nor the display.
 
 An application can register a callback with `eqml_ui_set_signal_handler()`
@@ -151,19 +155,25 @@ remain valid while registered. The logging callback handles diagnostic text.
 
 A scene can have integer, boolean and color properties, and string ones, which
 are slots. The application writes them with `eqml_ui_set_int()` and
-`eqml_ui_set()`. The compiler puts all expressions that use a property, a press, a
-flickable or the language into one function (`update`). The Runtime calls it
-before the next picture, the next input or the next question about the scene, and
-only for what changed. An expression sets a node with the same functions that the
-application has: `eqml_ui_set_visible()`, `eqml_ui_set_color()`,
-`eqml_ui_set_size()`, `eqml_ui_set_label()`, `eqml_ui_animate()`. Do not use these
-for a node that has a binding for the same thing.
+`eqml_ui_set()`. The compiler puts all expressions that use a property, a press,
+a flickable, the language or the size and the visibility of a node into one
+function (`update`). The Runtime calls it before the next picture, the next
+input or the next question about the scene, and only for what changed. An
+expression sets a node with the same functions that the application has:
+`eqml_ui_set_visible()`, `eqml_ui_set_color()`, `eqml_ui_set_size()`,
+`eqml_ui_set_label()`, `eqml_ui_animate()`. After a change of a size the Runtime
+computes the places and the dependent expressions again. If they still change
+after eight times, it writes "Binding loop detected" to the log and continues, as
+Qt. Do not use these functions for a node that has a binding for
+the same thing.
 
 ### Columns, rows and lists
 
 An `EQML_NODE_COLUMN` or `EQML_NODE_ROW` places its children one after the other
-and takes their size. A hidden child, or one without a size, takes no place. The
-Runtime computes this again after a change of a size, a text or a visibility.
+and takes their size. An `EQML_NODE_GRID` places them in `columns` columns, each
+with the size of its largest child. A hidden child, or one without a size, takes
+no place. The Runtime computes this again after a change of a size, a text or a
+visibility.
 
 `clip` of a node limits what its children show, and where they get input.
 
