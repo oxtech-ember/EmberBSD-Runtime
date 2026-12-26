@@ -1,6 +1,6 @@
 # EmberBSD QML scene renderer
 
-This directory implements `EQML_SCENE_ABI 9`, the small target-side runtime
+This directory implements `EQML_SCENE_ABI 10`, the small target-side runtime
 contract for compiled static scenes and opt-in interactive scenes. The SDK compiler owns QML
 parsing and emits a C translation unit defining `const struct eqml_scene
 eqml_app` (or another selected public symbol). Runtime does not parse QML or
@@ -156,16 +156,16 @@ remain valid while registered. The logging callback handles diagnostic text.
 A scene can have integer, boolean and color properties, and string ones, which
 are slots. The application writes them with `eqml_ui_set_int()` and
 `eqml_ui_set()`. The compiler puts all expressions that use a property, a press,
-a flickable, the language or the size and the visibility of a node into one
-function (`update`). The Runtime calls it before the next picture, the next
-input or the next question about the scene, and only for what changed. An
+a flickable, the language or the place, the size and the visibility of a node
+into one function (`update`). The Runtime calls it before the next picture, the
+next input or the next question about the scene, and only for what changed. An
 expression sets a node with the same functions that the application has:
 `eqml_ui_set_visible()`, `eqml_ui_set_color()`, `eqml_ui_set_size()`,
 `eqml_ui_set_label()`, `eqml_ui_animate()`. After a change of a size the Runtime
 computes the places and the dependent expressions again. If they still change
-after eight times, it writes "Binding loop detected" to the log and continues, as
-Qt. Do not use these functions for a node that has a binding for
-the same thing.
+after eight times, it writes "Binding loop detected" to the log and continues,
+as Qt. Do not use these functions for a node that has a binding for the same
+thing.
 
 ### Columns, rows and lists
 

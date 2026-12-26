@@ -1085,14 +1085,19 @@ eqml_ui_coordinate(struct eqml_ui *ui, size_t node, enum eqml_axis axis)
 	}
 	n = &ui->program->nodes[node];
 	p = &ui->places[node];
+	/* A binding or a layout can move it. */
+	if ((!ui->updating || ui->layout_stale || anchored(n, axis)) &&
+	    settle(ui) == -1)
+		return 0;
 	if (!anchored(n, axis))
 		return axis == EQML_AXIS_X ? p->local_x : p->local_y;
-	if (settle(ui) == -1 || place(ui, node) == -1)
+	if (place(ui, node) == -1)
 		return 0;
 	parent = n->parent >= 0 ? &ui->places[n->parent] : NULL;
 	if (axis == EQML_AXIS_X)
 		return narrow((int64_t)p->x - (parent != NULL ? parent->x : 0));
-	return narrow((int64_t)p->y - (parent != NULL ? parent->y : 0));
+	return narrow((int64_t)p->y - (parent != NULL ? (int64_t)parent->y -
+	    parent->scroll : 0));
 }
 
 static struct animation **
@@ -1151,6 +1156,7 @@ eqml_ui_animate(struct eqml_ui *ui, size_t node, enum eqml_axis axis,
 		if (target == *coordinate)
 			return 0;
 		*coordinate = target;
+		ui->uses |= EQML_USES_PLACE;
 		ui->recheck_pointer = ui->pointer_present;
 		move_nodes(ui);
 		return 0;
@@ -1989,6 +1995,7 @@ advance_animations(struct eqml_ui *ui)
 	}
 	if (!changed)
 		return 0;
+	ui->uses |= EQML_USES_PLACE;
 	move_nodes(ui);
 	return settle(ui) == -1 ? -1 : 1;
 }
@@ -2185,6 +2192,7 @@ move(struct eqml_ui *ui)
 				stop_animation(ui, &p->local_y);
 			p->local_x = x;
 			p->local_y = y;
+			ui->uses |= EQML_USES_PLACE;
 			move_nodes(ui);
 			if (settle(ui) == -1)
 				return -1;

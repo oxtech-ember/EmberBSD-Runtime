@@ -170,8 +170,9 @@ struct eqml_program {
 #define EQML_USES_SCROLL 4U
 #define EQML_USES_LANGUAGE 8U
 #define EQML_USES_GEOMETRY 16U
+#define EQML_USES_PLACE 32U
 /* The property or the slot with this index. Some of them share a bit. */
-#define EQML_USES_VALUE(index) (1U << (5 + (index) % 27))
+#define EQML_USES_VALUE(index) (1U << (6 + (index) % 26))
 #define EQML_USES_ALL UINT32_MAX
 
 /* Immutable compiled input is borrowed for the lifetime of the instance.
@@ -191,6 +192,7 @@ int eqml_ui_pointer(struct eqml_ui *, enum eqml_phase, int32_t, int32_t,
     uint32_t, uint32_t, uint64_t);
 int eqml_ui_tick(struct eqml_ui *, uint64_t);
 int eqml_ui_timeout(const struct eqml_ui *, uint64_t);
+/* The present place of a node in its parent. */
 int32_t eqml_ui_coordinate(struct eqml_ui *, size_t, enum eqml_axis);
 int eqml_ui_set_coordinate(struct eqml_ui *, size_t, enum eqml_axis, int32_t,
     uint32_t);

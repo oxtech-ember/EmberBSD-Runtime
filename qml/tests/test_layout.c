@@ -460,6 +460,38 @@ test_binding_loop(void)
 	eqml_ui_destroy(ui);
 }
 
+/* A binding follows the place of a node, also during its movement. */
+static int
+follow_place(struct eqml_ui *ui, unsigned int uses)
+{
+	return (uses & (EQML_USES_PLACE | EQML_USES_GEOMETRY)) == 0 ? 0 :
+	    eqml_ui_set_coordinate(ui, BAR, EQML_AXIS_X,
+	    eqml_ui_coordinate(ui, ROW, EQML_AXIS_X) + 3, 0);
+}
+
+static void
+test_place(void)
+{
+	struct eqml_program following = program;
+	const struct eqml_scene scene_of_it = { .width = SIDE, .height = SIDE,
+	    .program = &following };
+	struct eqml_ui *ui;
+
+	following.update = follow_place;
+	ui = eqml_ui_create(&scene_of_it, NULL, NULL);
+	assert(ui != NULL && eqml_ui_frame(ui) != NULL);
+	assert(eqml_ui_set_coordinate(ui, ROW, EQML_AXIS_X, 40, 0) == 0);
+	assert(eqml_ui_coordinate(ui, BAR, EQML_AXIS_X) == 43);
+	assert(eqml_ui_tick(ui, 100) != -1);
+	assert(eqml_ui_set_coordinate(ui, ROW, EQML_AXIS_X, 20, 100) == 0);
+	assert(eqml_ui_tick(ui, 150) == 1);
+	assert(eqml_ui_coordinate(ui, ROW, EQML_AXIS_X) == 30);
+	assert(eqml_ui_coordinate(ui, BAR, EQML_AXIS_X) == 33);
+	assert(eqml_ui_tick(ui, 200) == 1);
+	assert(eqml_ui_coordinate(ui, BAR, EQML_AXIS_X) == 23);
+	eqml_ui_destroy(ui);
+}
+
 /* A grid of three columns with a hidden child, and what follows its size. */
 enum { G_ROOT, GRID, A, B, B_INNER, C, D, LABEL, FOLLOWS, G_NODES };
 
@@ -580,6 +612,7 @@ main(void)
 	test_hidden_drag();
 	test_nested_question();
 	test_binding_loop();
+	test_place();
 	test_grid();
 	eqml_ui_destroy(ui);
 
