@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define EQML_SCENE_ABI 7
+#define EQML_SCENE_ABI 8
 
 enum {
 	EQML_HCENTER = 1,
@@ -35,6 +35,12 @@ struct eqml_font {
 	size_t glyph_count;
 	const uint8_t *pixels;
 	uint8_t line_height;
+	/* The kerning, or NULL. Each glyph has a class as the left and as the
+	 * right letter of a pair: two bytes for a glyph. The table has a row for
+	 * each left class, with a distance in 1/16 pixel for each right one. */
+	const uint8_t *classes;
+	const int8_t *kerning;
+	uint8_t kerning_columns;
 };
 
 enum eqml_wrap { EQML_NO_WRAP, EQML_WORD_WRAP, EQML_WRAP };
@@ -115,6 +121,7 @@ struct eqml_rect {
 	uint16_t width;
 	uint16_t height;
 	uint16_t color;
+	uint16_t radius; /* of the corners, at most half of the shorter side */
 };
 
 /* Packed, row-major RGB565 and optional straight (0..255) alpha.
@@ -141,9 +148,13 @@ struct eqml_image {
 	const struct eqml_bitmap *bitmap;
 };
 
+struct eqml_region { uint16_t x, y, width, height; };
+
 struct eqml_item {
 	enum eqml_item_kind kind;
 	uint8_t transparency; /* 0 = opaque, 255 = invisible */
+	/* Only this part of the scene shows the item. No width: all of it. */
+	struct eqml_region clip;
 	union {
 		struct eqml_rect rect;
 		struct eqml_text text;
@@ -173,7 +184,6 @@ void eqml_bitmap_read(const struct eqml_bitmap *, uint16_t row, uint16_t first,
     uint16_t count, uint16_t *);
 
 struct eqml_program;
-struct eqml_region { uint16_t x, y, width, height; };
 
 struct eqml_scene {
 	uint16_t width;
@@ -215,10 +225,12 @@ struct eqml_draw {
 	uint16_t color; /* EQML_FILL and EQML_PAINT */
 	uint8_t opacity; /* EQML_BLEND and EQML_PAINT, 255 = opaque */
 	/* A copy or a blend has a bitmap. A paint has a text, and paints its
-	 * letters, or no source, and paints the full rectangle. The draw starts
-	 * at source_* in the bitmap or in the text. */
+	 * letters, or the size and the radius of a round shape, or no source, and
+	 * paints the full rectangle. The draw starts at source_* in the bitmap,
+	 * the text or the shape. */
 	const struct eqml_bitmap *bitmap;
 	const struct eqml_text *text;
+	uint16_t shape_width, shape_height, radius;
 	uint16_t source_x, source_y;
 };
 
@@ -240,6 +252,9 @@ int eqml_text_shape(const struct eqml_scene *, const int32_t *values,
  * bytes. Return 0, or -1 with errno set. */
 int eqml_text_mask(const struct eqml_scene *, const int32_t *values,
     const struct eqml_text *, uint8_t *mask, size_t pitch);
+/* Write a rectangle with round corners as such a mask. */
+void eqml_round_mask(uint16_t width, uint16_t height, uint16_t radius,
+    uint8_t *mask, size_t pitch);
 /* Draw a text without a binding at its x and y into a picture of the caller,
  * which has pitch pixels in a row. Only the pixels in the region change. Return
  * 0, or -1 with errno set. */

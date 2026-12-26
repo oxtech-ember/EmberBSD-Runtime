@@ -47,7 +47,8 @@ test_hide_during_click(void)
 		{ .kind = EQML_NODE_AREA, .parent = 0, .width = 10, .height = 10,
 		  .buttons = 1, .drag_target = -1, .opacity_area = -1 }
 	};
-	const struct eqml_program program = { nodes, 2, 0, hide_parent, NULL, 0 };
+	const struct eqml_program program = { .nodes = nodes, .node_count = 2,
+	    .handler = hide_parent };
 	const struct eqml_scene scene = { .width = 10, .height = 10, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
 
@@ -89,7 +90,8 @@ main(void)
 		{ .kind=EQML_NODE_TEXT, .parent=0, .bottom_edge=EQML_EDGE_BOTTOM, .bottom_target=0,
 		  .pixel_size=10, .text_slot=-1, .opacity_area=-1 }
 	};
-	const struct eqml_program pg = { nodes, 5, 1, record, NULL, 0 };
+	const struct eqml_program pg = { .nodes = nodes, .node_count = 5,
+	    .string_count = 1, .handler = record };
 	struct eqml_scene scene = { .width=60, .height=60, .program=&pg };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
 	const struct eqml_scene *frame;

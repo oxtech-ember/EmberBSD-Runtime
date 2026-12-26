@@ -214,6 +214,49 @@ test_ui(void)
 	eqml_ui_destroy(ui);
 }
 
+/* The letters "ab" come nearer by 1.5 pixels, and "a…" is as before. */
+static void
+test_kerning(void)
+{
+	static uint8_t classes[2 * COUNT];
+	static const int8_t kerning[] = { 0, 0, 0, -24 };
+	struct eqml_text text = { .binding = -1, .pixel_size = 16,
+	    .layout = { .font = &font } };
+	struct eqml_text_shape shape;
+	static const struct { const char *text; size_t width; } want[] = {
+		{ "a", 10 }, { "ab", 19 }, { "abab", 37 }, { "ba", 20 },
+		{ "a\nb", 10 }, { "aa", 20 }
+	};
+	uint8_t mask[HEIGHT * 32];
+
+	for (size_t i = 0; i < COUNT; i++) {
+		classes[2 * i] = codes[i] == 'a';
+		classes[2 * i + 1] = codes[i] == 'b';
+	}
+	font.classes = classes;
+	font.kerning = kerning;
+	font.kerning_columns = 2;
+	for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+		text.prefix = want[i].text;
+		assert(eqml_text_shape(NULL, NULL, &text, &shape) == 0 &&
+		    shape.width == want[i].width);
+	}
+	text.prefix = "ab";
+	assert(eqml_text_mask(NULL, NULL, &text, mask, 32) == 0);
+	/* 10 - 1.5 pixels is 9 after the rounding, and b has pixel 4. */
+	assert(mask[3 * 32 + 1] == 255 && mask[3 * 32 + 9 + 1 + 4] == 255);
+	/* A break of the line has no kerning. */
+	text.prefix = "a ab";
+	text.layout.width = 35;
+	text.layout.wrap = EQML_WRAP;
+	assert(eqml_text_shape(NULL, NULL, &text, &shape) == 0 &&
+	    shape.height == 2 * HEIGHT);
+	text.layout.width = 39;
+	assert(eqml_text_shape(NULL, NULL, &text, &shape) == 0 &&
+	    shape.height == HEIGHT);
+	font.kerning = NULL;
+}
+
 int
 main(void)
 {
@@ -221,5 +264,6 @@ main(void)
 	test_lines();
 	test_shape();
 	test_ui();
+	test_kerning();
 	return 0;
 }

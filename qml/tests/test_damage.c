@@ -83,7 +83,7 @@ test_visibility(void)
 		  .transparency = 255, .buttons = 1, .opacity_area = -1,
 		  .drag_target = -1 }
 	};
-	const struct eqml_program program = { nodes, 5, 0, NULL, NULL, 0 };
+	const struct eqml_program program = { .nodes = nodes, .node_count = 5 };
 	const struct eqml_scene scene = { .width = WIDTH, .height = HEIGHT,
 	    .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -92,7 +92,7 @@ test_visibility(void)
 
 	assert(ui != NULL);
 	check(ui, &s);
-	assert(eqml_ui_frame(ui)->item_count == 2);
+	assert(eqml_ui_frame(ui)->item_count == 1);
 	assert(!eqml_ui_visible(ui, 3) && s.pixels[2][4] == 0xf800);
 	assert(eqml_ui_set_visible(ui, 3, 1) == 0);
 	check(ui, &s);
@@ -135,7 +135,7 @@ test_images(void)
 		  .width = 3, .height = 2, .bitmap = &overlay,
 		  .transparency = 127, .opacity_area = -1 }
 	};
-	const struct eqml_program program = { nodes, 3, 0, NULL, NULL, 0 };
+	const struct eqml_program program = { .nodes = nodes, .node_count = 3 };
 	const struct eqml_scene scene = { .width = WIDTH, .height = HEIGHT,
 	    .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -229,8 +229,8 @@ test_text_handler_error(void)
 		  .pixel_size = 14, .text = "21", .text_slot = 0,
 		  .opacity_area = -1 }
 	};
-	static const struct eqml_program program = { nodes, 3, 1,
-	    test_handler_error, NULL, 0 };
+	static const struct eqml_program program = { .nodes = nodes, .node_count = 3,
+	    .string_count = 1, .handler = test_handler_error };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -258,8 +258,8 @@ test_nested_text_handler(void)
 		  .pixel_size = 14, .text = "second", .text_slot = 1,
 		  .opacity_area = -1 }
 	};
-	static const struct eqml_program program = { nodes, 3, 2,
-	    test_handler_nested, NULL, 0 };
+	static const struct eqml_program program = { .nodes = nodes, .node_count = 3,
+	    .string_count = 2, .handler = test_handler_nested };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -285,7 +285,7 @@ test_same_width_text_update(void)
 		  .pixel_size = 14, .text = "21", .text_slot = 0,
 		  .opacity_area = -1 }
 	};
-	static const struct eqml_program program = { nodes, 2, 1, NULL, NULL, 0 };
+	static const struct eqml_program program = { .nodes = nodes, .node_count = 2, .string_count = 1 };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -311,7 +311,7 @@ test_network_lab_clock_update(void)
 		  .pixel_size = 44, .text = "12:34:56", .text_slot = 0,
 		  .opacity_area = -1 }
 	};
-	static const struct eqml_program program = { nodes, 2, 1, NULL, NULL, 0 };
+	static const struct eqml_program program = { .nodes = nodes, .node_count = 2, .string_count = 1 };
 	static const struct eqml_scene scene = { .width = 480, .height = 480,
 	    .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -346,7 +346,7 @@ test_text_damage(void)
 		  .pixel_size = 14, .text = "21", .text_slot = 0,
 		  .opacity_area = -1, .hidden = 1 }
 	};
-	static const struct eqml_program program = { nodes, 5, 1, NULL, NULL, 0 };
+	static const struct eqml_program program = { .nodes = nodes, .node_count = 5, .string_count = 1 };
 	static const struct eqml_scene scene = { .width = WIDTH,
 	    .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
@@ -412,7 +412,7 @@ test_region_list(void)
 		{ .kind = EQML_NODE_RECT, .parent = -1, .width = BIG,
 		  .height = BIG, .color = 0x0841, .opacity_area = -1 }
 	};
-	const struct eqml_program program = { nodes, MOVERS + 1, 0, NULL, NULL, 0 };
+	const struct eqml_program program = { .nodes = nodes, .node_count = MOVERS + 1 };
 	const struct eqml_scene scene = { .width = BIG, .height = BIG,
 	    .program = &program };
 	struct eqml_ui *ui;
@@ -482,7 +482,7 @@ main(void)
 		  .pixel_size = 14, .text = "AB", .text_slot = 0,
 		  .opacity_area = -1, .hidden = 1 }
 	};
-	static const struct eqml_program program = { nodes, 6, 1, NULL, NULL, 0 };
+	static const struct eqml_program program = { .nodes = nodes, .node_count = 6, .string_count = 1 };
 	static const struct eqml_scene scene = { .width = WIDTH, .height = HEIGHT, .program = &program };
 	struct eqml_ui *ui = eqml_ui_create(&scene, NULL, NULL);
 	struct surface s = { .fail_y = -1 };

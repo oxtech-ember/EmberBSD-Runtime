@@ -376,7 +376,7 @@ static void
 compose_reference(const struct eqml_scene *scene, uint16_t *screen,
     const struct eqml_draw *draws, size_t count)
 {
-	static uint8_t mask[64 * 256];
+	static uint8_t mask[256 * 256];
 	size_t i;
 	unsigned int x, y;
 
@@ -392,6 +392,17 @@ compose_reference(const struct eqml_scene *scene, uint16_t *screen,
 			    d->source_y + d->height <= d->bitmap->height &&
 			    (d->kind == EQML_BLEND) == (d->opacity != 255 ||
 			    d->bitmap->alpha != NULL));
+		if (d->radius != 0) {
+			assert(d->kind == EQML_PAINT && d->text == NULL &&
+			    d->source_x + d->width <= d->shape_width &&
+			    d->source_y + d->height <= d->shape_height &&
+			    d->shape_width <= 256 && d->shape_height <= 256);
+			memset(mask, 7, sizeof(mask));
+			eqml_round_mask(d->shape_width, d->shape_height,
+			    d->radius, mask, 256);
+			assert(d->shape_width == 256 ||
+			    mask[d->shape_width] == 7);
+		}
 		if (d->text != NULL) {
 			struct eqml_text_shape shape;
 
@@ -416,14 +427,15 @@ compose_reference(const struct eqml_scene *scene, uint16_t *screen,
 					continue;
 				}
 				if (d->kind == EQML_PAINT) {
-					const uint8_t a = d->text == NULL ? 255 :
-					    mask[(d->source_y + y) * 256 +
+					const unsigned int a =
+					    d->text == NULL && d->radius == 0 ?
+					    255 : mask[(d->source_y + y) * 256 +
 					    d->source_x + x];
 
-					assert(a == 0 || a == 255);
-					if (a != 0)
-						*to = blend_reference(*to,
-						    d->color, 255U - d->opacity);
+					assert(a == 0 || a == 255 ||
+					    d->radius != 0);
+					*to = blend_reference(*to, d->color, 255U -
+					    (d->opacity * a + 127U) / 255U);
 					continue;
 				}
 				at = (size_t)(d->source_y + y) *
@@ -442,6 +454,31 @@ compose_reference(const struct eqml_scene *scene, uint16_t *screen,
 			}
 		}
 	}
+}
+
+/* The opacity of a pixel of a rectangle: how many of 16 points are not farther
+ * from the center of the nearest corner than the radius. */
+static unsigned int
+round_reference(const struct eqml_rect *q, int32_t x, int32_t y)
+{
+	const double side = q->width < q->height ? q->width : q->height;
+	double radius = q->radius;
+	unsigned int count = 0;
+
+	if (radius > side / 2)
+		radius = (double)(int)(side / 2);
+	for (int i = 0; i < 16; i++) {
+		const double px = x + (i % 4) / 4.0 + 0.125;
+		const double py = y + (i / 4) / 4.0 + 0.125;
+		const double dx = px < radius ? radius - px :
+		    px > q->width - radius ? px - q->width + radius : 0;
+		const double dy = py < radius ? radius - py :
+		    py > q->height - radius ? py - q->height + radius : 0;
+
+		count += dx * dx + dy * dy <= radius * radius || dx == 0 ||
+		    dy == 0;
+	}
+	return (count * 255 + 8) / 16;
 }
 
 /* Pack an image, also with groups that a good compiler would not use. */
@@ -564,6 +601,14 @@ test_random_layers(void)
 			memset(&items[i], 0, sizeof(items[i]));
 			items[i].transparency = next_random(3) != 0 ? 0 :
 			    (uint8_t)next_random(256);
+			if (next_random(3) == 0) {
+				items[i].clip.x = (uint16_t)next_random(WIDTH);
+				items[i].clip.y = (uint16_t)next_random(HEIGHT);
+				items[i].clip.width =
+				    (uint16_t)next_random(WIDTH);
+				items[i].clip.height =
+				    (uint16_t)(1 + next_random(HEIGHT));
+			}
 			if (next_random(4) == 0) {
 				struct eqml_image *image = &items[i].data.image;
 
@@ -580,6 +625,8 @@ test_random_layers(void)
 				rect->width = (uint16_t)next_random(2 * WIDTH);
 				rect->height = (uint16_t)next_random(2 * HEIGHT);
 				rect->color = (uint16_t)next_random(65536);
+				if (next_random(2) == 0)
+					rect->radius = (uint16_t)next_random(40);
 			}
 		}
 		for (i = 0; i < WIDTH + 2; i++)
@@ -602,14 +649,24 @@ test_random_layers(void)
 					    &items[i].data.image;
 					unsigned int o = 255U -
 					    items[i].transparency;
+					const struct eqml_region *c =
+					    &items[i].clip;
 					size_t at;
 
+					if (c->width != 0 && (px < c->x ||
+					    px >= c->x + c->width || y < c->y ||
+					    y >= (unsigned int)c->y + c->height))
+						continue;
 					if (items[i].kind == EQML_RECT) {
 						if (px >= q->x && px < q->x + q->width &&
 						    (int32_t)y >= q->y &&
 						    (int32_t)y < q->y + q->height)
 							want = blend_reference(want,
-							    q->color, 255U - o);
+							    q->color, 255U - (o *
+							    round_reference(q,
+							    px - q->x,
+							    (int32_t)y - q->y) +
+							    127U) / 255U);
 						continue;
 					}
 					if (px < m->x || px >= m->x + IMAGE_W ||
@@ -628,12 +685,13 @@ test_random_layers(void)
 		}
 		{
 			static uint16_t screen[WIDTH * HEIGHT];
-			struct eqml_draw draws[8];
+			struct eqml_draw draws[32];
 			const size_t count = eqml_compose_region(&scene, NULL, &region,
-			    draws, 8);
+			    draws, 32);
 
 			/* Only a long list of items needs the CPU. */
-			assert(count <= 8 && (count != 0 || scene.item_count > 7));
+			assert(count <= 32 && (count != 0 ||
+			    scene.item_count > 10));
 			for (i = 0; i < WIDTH * HEIGHT; i++)
 				screen[i] = 0xa5a5;
 			compose_reference(&scene, screen, draws, count);
@@ -722,7 +780,8 @@ test_text_masks(void)
 		{ .code = 'a', .width = 4, .height = 2, .advance = 300,
 		    .top = 5, .offset = 1 }
 	};
-	static const struct eqml_font font = { glyphs, 3, shades, 9 };
+	static const struct eqml_font font = { .glyphs = glyphs,
+	    .glyph_count = 3, .pixels = shades, .line_height = 9 };
 	const struct eqml_int properties[] = { { "n", 0 } };
 	uint16_t line[256];
 	unsigned int round, x, y;

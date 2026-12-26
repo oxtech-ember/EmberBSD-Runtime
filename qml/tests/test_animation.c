@@ -37,7 +37,7 @@ static const struct eqml_node nodes[] = {
 	{ .kind = EQML_NODE_RECT, .parent = 1, .width = 2, .height = 2,
 	  .anchors = EQML_HCENTER, .opacity_area = -1 }
 };
-static const struct eqml_program program = { nodes, 4, 0, handle, NULL, 0 };
+static const struct eqml_program program = { .nodes = nodes, .node_count = 4, .handler = handle };
 static const struct eqml_scene scene = { .width = 200, .height = 80, .program = &program };
 
 static int32_t
@@ -124,7 +124,10 @@ curves(void)
 static uint8_t
 transparency(struct eqml_ui *ui, size_t item)
 {
-	return eqml_ui_frame(ui)->items[item].transparency;
+	const struct eqml_scene *frame = eqml_ui_frame(ui);
+
+	/* What nobody sees is not in the frame. */
+	return frame->item_count <= 2 ? 255 : frame->items[item].transparency;
 }
 
 static void
@@ -143,7 +146,8 @@ declared_tracks(void)
 		{ .node = 1, .axis = EQML_AXIS_OPACITY, .has_from = 1, .loops = 2,
 		  .keys = fade, .key_count = 1 }
 	};
-	struct eqml_program animated = { nodes, 4, 0, NULL, tracks, 2 };
+	struct eqml_program animated = { .nodes = nodes, .node_count = 4,
+	    .tracks = tracks, .track_count = 2 };
 	const struct eqml_scene view = { .width = 200, .height = 80,
 	    .program = &animated };
 	struct eqml_ui *ui = eqml_ui_create(&view, NULL, NULL);

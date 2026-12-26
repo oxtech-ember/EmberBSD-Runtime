@@ -294,6 +294,24 @@ letter_advance(const struct eqml_text *text, uint32_t code)
 	return g != NULL ? g->advance : 0;
 }
 
+/* The change of the distance between two letters. */
+static int32_t
+letter_kerning(const struct eqml_text *text, uint32_t left, uint32_t right)
+{
+	const struct eqml_font *font = text->layout.font;
+	const struct eqml_glyph *a, *b;
+
+	if (left == 0 || font == NULL || font->kerning == NULL)
+		return 0;
+	a = font_glyph(font, left);
+	b = font_glyph(font, right);
+	if (a == NULL || b == NULL)
+		return 0;
+	return font->kerning[(size_t)font->classes[2 * (a - font->glyphs)] *
+	    font->kerning_columns +
+	    font->classes[2 * (b - font->glyphs) + 1]] * (FINE / 16);
+}
+
 /* The bitmap font has a space between its letters, but not after the last. */
 static int32_t
 after_last(const struct eqml_text *text)
@@ -362,7 +380,7 @@ next_line(const struct text_run *run, const struct eqml_text *text,
 	while (letter < run->length) {
 		size_t after = place;
 		const uint32_t code = run_letter(run, &after);
-		const int32_t advance = letter_advance(text, code);
+		int32_t advance;
 
 		if (code == '\n') {
 			place = after;
@@ -370,6 +388,8 @@ next_line(const struct text_run *run, const struct eqml_text *text,
 			line->more = 1;
 			break;
 		}
+		advance = letter_advance(text, code) +
+		    letter_kerning(text, before, code);
 		if (code == ' ' && before != ' ') {
 			word = *line;
 			word.more = 1;
@@ -571,6 +591,66 @@ fill565(uint16_t *pixels, size_t count, uint16_t color)
 		*(uint16_t *)(void *)p = color;
 }
 
+/* A place in the scene. It can be far outside of it. */
+struct box {
+	int64_t left, top, right, bottom;
+};
+
+static void
+limit_box(struct box *box, const struct eqml_region *region)
+{
+	if (box->left < region->x)
+		box->left = region->x;
+	if (box->top < region->y)
+		box->top = region->y;
+	if (box->right > region->x + region->width)
+		box->right = region->x + region->width;
+	if (box->bottom > region->y + region->height)
+		box->bottom = region->y + region->height;
+}
+
+static inline int
+empty_box(const struct box *box)
+{
+	return box->left >= box->right || box->top >= box->bottom;
+}
+
+static uint16_t
+rect_radius(const struct eqml_rect *rect)
+{
+	const uint16_t side = rect->width < rect->height ? rect->width :
+	    rect->height;
+
+	return rect->radius <= side / 2 ? rect->radius : side / 2;
+}
+
+/* How much of a pixel in the left upper corner is inside, from 4 x 4 samples. */
+static unsigned int
+corner_alpha(unsigned int x, unsigned int y, unsigned int radius)
+{
+	unsigned int count = 0;
+
+	for (unsigned int i = 0; i < 16; i++) {
+		const uint32_t dx = 8 * (radius - x) - 2 * (i % 4) - 1;
+		const uint32_t dy = 8 * (radius - y) - 2 * (i / 4) - 1;
+
+		count += dx * dx + dy * dy <= 64 * radius * radius;
+	}
+	return (count * 255 + 8) / 16;
+}
+
+/* The opacity of a pixel of a rectangle that has a legal radius. */
+static unsigned int
+round_alpha(uint16_t width, uint16_t height, uint16_t radius, unsigned int x,
+    unsigned int y)
+{
+	if (x >= width / 2U)
+		x = width - 1U - x;
+	if (y >= height / 2U)
+		y = height - 1U - y;
+	return x < radius && y < radius ? corner_alpha(x, y, radius) : 255;
+}
+
 #define NEAR_LIMIT 64
 
 /* The items to look at for each row, in paint order. */
@@ -591,39 +671,39 @@ find_near_items(const struct eqml_scene *scene, const int32_t *values,
 	near->count = 0;
 	for (i = 0; i < scene->item_count; i++) {
 		const struct eqml_item *item = &scene->items[i];
-		int64_t left = region->x, width = region->width, top, height;
+		struct box box = { region->x, region->y,
+		    region->x + region->width, region->y + region->height };
 
 		if (item->transparency == 255)
 			continue;
 		if (item->kind == EQML_RECT) {
-			left = item->data.rect.x;
-			width = item->data.rect.width;
-			top = item->data.rect.y;
-			height = item->data.rect.height;
+			box.left = item->data.rect.x;
+			box.top = item->data.rect.y;
+			box.right = box.left + item->data.rect.width;
+			box.bottom = box.top + item->data.rect.height;
 		} else if (item->kind == EQML_IMAGE) {
-			left = item->data.image.x;
-			width = item->data.image.bitmap->width;
-			top = item->data.image.y;
-			height = item->data.image.bitmap->height;
+			box.left = item->data.image.x;
+			box.top = item->data.image.y;
+			box.right = box.left + item->data.image.bitmap->width;
+			box.bottom = box.top + item->data.image.bitmap->height;
 		} else {
 			const struct eqml_text *text = &item->data.text;
 			struct text_run run = { .width = text->shape_width,
 			    .height = text->shape_height };
 
 			/* The caller finds the error again. */
-			if (run.height == 0 && prepare_run(scene, text, values,
-			    &run) == -1) {
-				top = region->y;
-				height = region->height;
-			} else {
-				top = text_top(text, &run);
-				height = run.height;
-				left = text_left(text, &run);
-				width = run.width;
+			if (run.height != 0 || prepare_run(scene, text, values,
+			    &run) == 0) {
+				box.left = text_left(text, &run);
+				box.top = text_top(text, &run);
+				box.right = box.left + run.width;
+				box.bottom = box.top + run.height;
 			}
 		}
-		if (left >= region->x + region->width || left + width <= region->x ||
-		    top >= region->y + region->height || top + height <= region->y)
+		limit_box(&box, region);
+		if (item->clip.width != 0)
+			limit_box(&box, &item->clip);
+		if (empty_box(&box))
 			continue;
 		if (near->count == NEAR_LIMIT) {
 			near->all = scene->items;
@@ -649,25 +729,28 @@ covering_item(const struct near_items *near, const struct eqml_region *region,
 
 	for (i = near->count; i-- > 0;) {
 		const struct eqml_item *item = near_item(near, i);
-		int64_t left, top, width, height;
+		struct box box;
 
 		if (item->transparency != 0)
 			continue;
-		if (item->kind == EQML_RECT) {
-			left = item->data.rect.x;
-			top = item->data.rect.y;
-			width = item->data.rect.width;
-			height = item->data.rect.height;
+		if (item->kind == EQML_RECT && item->data.rect.radius == 0) {
+			box.left = item->data.rect.x;
+			box.top = item->data.rect.y;
+			box.right = box.left + item->data.rect.width;
+			box.bottom = box.top + item->data.rect.height;
 		} else if (item->kind == EQML_IMAGE &&
 		    item->data.image.bitmap->alpha == NULL) {
-			left = item->data.image.x;
-			top = item->data.image.y;
-			width = item->data.image.bitmap->width;
-			height = item->data.image.bitmap->height;
+			box.left = item->data.image.x;
+			box.top = item->data.image.y;
+			box.right = box.left + item->data.image.bitmap->width;
+			box.bottom = box.top + item->data.image.bitmap->height;
 		} else
 			continue;
-		if (left <= region->x && top <= first && top + height >= end &&
-		    left + width >= region->x + region->width)
+		if (item->clip.width != 0)
+			limit_box(&box, &item->clip);
+		if (box.left <= region->x && box.top <= first &&
+		    box.bottom >= end &&
+		    box.right >= region->x + region->width)
 			return (ptrdiff_t)i;
 	}
 	return -1;
@@ -804,6 +887,63 @@ draw_image_row(const struct eqml_region *region, const struct eqml_image *img,
 	}
 }
 
+static void
+draw_rect_row(const struct eqml_region *region, const struct eqml_rect *rect,
+    uint16_t y, uint16_t *line, uint8_t transparency)
+{
+	struct box box = { rect->x, rect->y, (int64_t)rect->x + rect->width,
+	    (int64_t)rect->y + rect->height };
+	const struct eqml_region row = { region->x, y, region->width, 1 };
+	const uint16_t radius = rect_radius(rect);
+	const int64_t left = rect->x, right = box.right;
+	const int64_t near = y - (int64_t)rect->y < box.bottom - 1 - y ?
+	    y - (int64_t)rect->y : box.bottom - 1 - y;
+
+	limit_box(&box, &row);
+	if (empty_box(&box))
+		return;
+	if (near < radius) {
+		for (unsigned int i = 0; i < radius; i++) {
+			const unsigned int alpha = divide255(corner_alpha(i,
+			    (unsigned int)near, radius) *
+			    (255U - transparency));
+			const int64_t ends[2] = { left + i, right - 1 - i };
+
+			for (int k = 0; k < 2; k++)
+				if (ends[k] >= box.left && ends[k] < box.right)
+					line[ends[k]] = blend565(line[ends[k]],
+					    rect->color, 255U - alpha);
+		}
+		if (box.left < left + radius)
+			box.left = left + radius;
+		if (box.right > right - radius)
+			box.right = right - radius;
+	}
+	if (box.left >= box.right)
+		return;
+	if (transparency == 0) {
+		fill565(line + box.left, (size_t)(box.right - box.left),
+		    rect->color);
+		return;
+	}
+	for (int64_t x = box.left; x < box.right; x++)
+		line[x] = blend565(line[x], rect->color, transparency);
+}
+
+void
+eqml_round_mask(uint16_t width, uint16_t height, uint16_t radius,
+    uint8_t *mask, size_t pitch)
+{
+	for (unsigned int y = 0; y < height; y++, mask += pitch) {
+		memset(mask, 255, width);
+		if (y >= radius && y < (unsigned int)height - radius)
+			continue;
+		for (unsigned int x = 0; x < radius; x++)
+			mask[x] = mask[width - 1U - x] = (uint8_t)round_alpha(
+			    width, height, radius, x, y);
+	}
+}
+
 /* Where the letters go: a row of pixels that take a color, or of a mask. Only
  * the columns from first to end change. */
 struct text_target {
@@ -925,6 +1065,7 @@ draw_text_row(const struct eqml_text *text, const struct text_run *run,
 		struct bitmap_sample sample;
 		int64_t x = left;
 		size_t place = line.place;
+		uint32_t before = 0;
 
 		if (row >= rows) {
 			above->line = line;
@@ -943,8 +1084,14 @@ draw_text_row(const struct eqml_text *text, const struct text_run *run,
 			    run_letter(run, &place) : DOTS;
 			const int32_t advance = letter_advance(text, code);
 
+			int64_t at;
+
+			/* next_line() has no kerning before the dots. */
+			if (i < line.letters)
+				x += letter_kerning(text, before, code);
+			before = code;
 			/* Not a division: x can be negative. */
-			const int64_t at = (x + FINE / 2) >> 6;
+			at = (x + FINE / 2) >> 6;
 
 			/* No letter starts so far before its place. */
 			if (at >= box.end + 128)
@@ -989,42 +1136,33 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 		for (i = cover < 0 ? 0 : (size_t)cover; i < near.count; i++) {
 			const struct eqml_item *item = near_item(&near, i);
 
+			struct eqml_region part = *region;
+
+			if (item->clip.width != 0) {
+				struct box box = { region->x, y,
+				    region->x + region->width, y + 1 };
+
+				limit_box(&box, &item->clip);
+				if (empty_box(&box))
+					continue;
+				part.x = (uint16_t)box.left;
+				part.width = (uint16_t)(box.right - box.left);
+			}
 			if (item->kind == EQML_IMAGE) {
-				draw_image_row(region, &item->data.image, y, line, item->transparency);
+				draw_image_row(&part, &item->data.image, y,
+				    line, item->transparency);
 				continue;
 			}
 			if (item->kind == EQML_RECT) {
-				const struct eqml_rect *rect = &item->data.rect;
-				int64_t left = rect->x;
-				int64_t top = rect->y;
-				int64_t right = left + rect->width;
-				int64_t bottom = top + rect->height;
-				int64_t x;
-
-				if (rect->width == 0 || rect->height == 0 ||
-				    (int64_t)y < top || (int64_t)y >= bottom)
-					continue;
-				if (left < region->x)
-					left = region->x;
-				if (right > region->x + region->width)
-					right = region->x + region->width;
-				if (item->transparency == 0) {
-					if (right > left)
-						fill565(line + left,
-						    (size_t)(right - left),
-						    rect->color);
-					continue;
-				}
-				for (x = left; x < right; x++)
-					line[x] = blend565(line[x], rect->color,
-					    item->transparency);
+				draw_rect_row(&part, &item->data.rect, y, line,
+				    item->transparency);
 				continue;
 			}
 			if (item->kind == EQML_TEXT) {
 				const struct eqml_text *text = &item->data.text;
 				const struct text_target to = { .line = line,
-				    .first = region->x,
-				    .end = region->x + region->width,
+				    .first = part.x,
+				    .end = part.x + part.width,
 				    .color = text->color,
 				    .transparency = item->transparency };
 				struct text_above above = NOTHING_ABOVE;
@@ -1050,30 +1188,74 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 	return 0;
 }
 
-/* Limit a draw to the region. Return 0 if nothing stays. */
+/* Limit a draw to the region and the clip of its item. Return 0 if nothing
+ * stays. */
 static int
-clip_draw(const struct eqml_region *region, int32_t x, int32_t y,
-    uint16_t width, uint16_t height, struct eqml_draw *draw)
+clip_draw(const struct eqml_region *region, const struct eqml_item *item,
+    int32_t x, int32_t y, uint16_t width, uint16_t height,
+    struct eqml_draw *draw)
 {
-	int64_t left = x, right = left + width, top = y, bottom = top + height;
+	struct box box = { x, y, (int64_t)x + width, (int64_t)y + height };
 
-	if (left < region->x)
-		left = region->x;
-	if (right > region->x + region->width)
-		right = region->x + region->width;
-	if (top < region->y)
-		top = region->y;
-	if (bottom > region->y + region->height)
-		bottom = region->y + region->height;
-	if (left >= right || top >= bottom)
+	limit_box(&box, region);
+	if (item->clip.width != 0)
+		limit_box(&box, &item->clip);
+	if (empty_box(&box))
 		return 0;
-	draw->x = (uint16_t)left;
-	draw->y = (uint16_t)top;
-	draw->width = (uint16_t)(right - left);
-	draw->height = (uint16_t)(bottom - top);
-	draw->source_x = (uint16_t)(left - x);
-	draw->source_y = (uint16_t)(top - y);
+	draw->x = (uint16_t)box.left;
+	draw->y = (uint16_t)box.top;
+	draw->width = (uint16_t)(box.right - box.left);
+	draw->height = (uint16_t)(box.bottom - box.top);
+	draw->source_x = (uint16_t)(box.left - x);
+	draw->source_y = (uint16_t)(box.top - y);
 	return 1;
+}
+
+/* A mask of a small shape is cheaper than some draws. A larger one has a mask
+ * only for the parts with the corners. */
+#define SMALL_SHAPE 4096
+
+/* Add the draws of a rectangle. Return the new count, or 0 for too many. */
+static size_t
+compose_rect(const struct eqml_region *region, const struct eqml_item *item,
+    struct eqml_draw *draws, size_t count, size_t limit)
+{
+	const struct eqml_rect *rect = &item->data.rect;
+	const uint16_t radius = rect_radius(rect);
+	const uint16_t caps = (uint16_t)(2 * radius);
+	const int whole = radius == 0 || rect->height == caps ||
+	    (size_t)rect->width * rect->height <= SMALL_SHAPE;
+
+	for (int part = whole ? 2 : 0; part < 3; part++) {
+		struct eqml_draw draw = { .color = rect->color,
+		    .opacity = (uint8_t)(255 - item->transparency) };
+		int64_t y = rect->y;
+		uint16_t height = rect->height;
+
+		if (!whole && part == 1) {
+			y += radius;
+			height = (uint16_t)(height - caps);
+		} else if (radius != 0) {
+			draw.radius = radius;
+			draw.shape_width = rect->width;
+			draw.shape_height = whole ? height : caps;
+			if (!whole) {
+				y += part == 0 ? 0 : height - radius;
+				height = radius;
+			}
+		}
+		draw.kind = draw.radius != 0 || item->transparency != 0 ?
+		    EQML_PAINT : EQML_FILL;
+		if (y > INT32_MAX || !clip_draw(region, item, rect->x,
+		    (int32_t)y, rect->width, height, &draw))
+			continue;
+		if (!whole && part == 2)
+			draw.source_y = (uint16_t)(draw.source_y + radius);
+		if (count == limit)
+			return 0;
+		draws[count++] = draw;
+	}
+	return count;
 }
 
 /* FNV-1a, a hash that needs no table. */
@@ -1210,21 +1392,17 @@ eqml_compose_region(const struct eqml_scene *scene, const int32_t *values,
 		if (item->transparency == 255)
 			continue;
 		if (item->kind == EQML_RECT) {
-			const struct eqml_rect *rect = &item->data.rect;
-
-			if (item->transparency != 0)
-				draw.kind = EQML_PAINT;
-			draw.color = rect->color;
-			if (!clip_draw(region, rect->x, rect->y, rect->width,
-			    rect->height, &draw))
-				continue;
+			count = compose_rect(region, item, draws, count, limit);
+			if (count == 0)
+				return 0;
+			continue;
 		} else if (item->kind == EQML_IMAGE) {
 			const struct eqml_image *image = &item->data.image;
 
 			draw.bitmap = image->bitmap;
 			draw.kind = image->bitmap->alpha != NULL ||
 			    item->transparency != 0 ? EQML_BLEND : EQML_COPY;
-			if (!clip_draw(region, image->x, image->y,
+			if (!clip_draw(region, item, image->x, image->y,
 			    image->bitmap->width, image->bitmap->height, &draw))
 				continue;
 		} else if (item->kind == EQML_TEXT) {
@@ -1242,7 +1420,7 @@ eqml_compose_region(const struct eqml_scene *scene, const int32_t *values,
 			draw.kind = EQML_PAINT;
 			draw.color = text->color;
 			draw.text = text;
-			if (!clip_draw(region, (int32_t)left, (int32_t)top,
+			if (!clip_draw(region, item, (int32_t)left, (int32_t)top,
 			    (uint16_t)run.width, (uint16_t)run.height, &draw))
 				continue;
 		} else

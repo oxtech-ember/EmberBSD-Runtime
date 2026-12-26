@@ -136,26 +136,26 @@ draw_with_cpu(struct eqml_wsdisplay *display, const struct prepared *p)
 #endif
 
 #define MAX_REGIONS 8
-#define MAX_DRAWS 32
+#define MAX_DRAWS 256
 #define MAX_PIECES 16
-#define MAX_TEXTS 32
+#define MAX_MASKS 128
 #define SOLID_ROWS 64	/* a higher rectangle needs more operations */
-#define TEXT_ROWS 128
+#define MASK_ROWS 256
 
 struct picture {
 	const struct eqml_bitmap *bitmap;
 	size_t offset;
 };
 
-/* The mask of a text that the program drew before. */
-struct drawn_text {
+/* The mask of a text or of a round shape that the program drew before. */
+struct drawn_mask {
 	uint64_t key;
 	size_t width, height, offset;
 };
 
 /* Memory that the pixel processor can read. The back picture is first. If the
  * scene has rectangles, some rows of a mask that is all opaque follow it, and
- * if it has texts, memory for their masks. Then come the images: RGB565 if they
+ * if it has texts or round shapes, memory for their masks. Then come the images: RGB565 if they
  * are opaque, or ARGB8888. The memory has pieces, and each picture is fully in
  * one of them. */
 struct eqml_surface {
@@ -167,9 +167,10 @@ struct eqml_surface {
 	struct wsdisplayio_compose_op ops[WSCOMPOSE_MAX_OPS];
 	uint32_t op_count;
 	int can_paint; /* the kernel knows the operations with a color */
-	size_t solid, texts; /* offsets, or SIZE_MAX */
-	size_t text_size, text_used;
-	struct drawn_text drawn[MAX_TEXTS];
+	size_t solid, masks; /* offsets, or SIZE_MAX */
+	size_t mask_size, mask_used;
+	struct drawn_mask drawn[MAX_MASKS];
+	struct eqml_draw draws[MAX_DRAWS]; /* of the current region */
 	size_t drawn_count;
 	size_t picture_count;
 	struct picture pictures[];
@@ -323,13 +324,14 @@ eqml_wsdisplay_accelerate(struct eqml_wsdisplay *display,
 	if (s == NULL)
 		return -1;
 	(void)take_room(used, display->map_size, piece);
-	s->solid = s->texts = SIZE_MAX;
+	s->solid = s->masks = SIZE_MAX;
 	if (has_node(scene, EQML_NODE_RECT))
 		s->solid = take_room(used,
 		    (size_t)display->width * SOLID_ROWS, piece);
-	if (has_node(scene, EQML_NODE_TEXT)) {
-		s->text_size = (size_t)display->width * TEXT_ROWS;
-		s->texts = take_room(used, s->text_size, piece);
+	if (has_node(scene, EQML_NODE_TEXT) ||
+	    has_node(scene, EQML_NODE_RECT)) {
+		s->mask_size = (size_t)display->width * MASK_ROWS;
+		s->masks = take_room(used, s->mask_size, piece);
 	}
 	for (i = 0; i < scene->program->node_count; i++) {
 		const struct eqml_bitmap *bitmap = scene_bitmap(scene, i);
@@ -375,8 +377,8 @@ eqml_wsdisplay_accelerate(struct eqml_wsdisplay *display,
 	s->offset = memory.offset;
 	if (s->solid != SIZE_MAX && s->solid >= size)
 		s->solid = SIZE_MAX;
-	if (s->texts != SIZE_MAX && s->texts >= size)
-		s->texts = SIZE_MAX;
+	if (s->masks != SIZE_MAX && s->masks >= size)
+		s->masks = SIZE_MAX;
 	if (s->solid != SIZE_MAX)
 		memset(s->map + s->solid, 255,
 		    (size_t)display->width * SOLID_ROWS);
@@ -416,6 +418,19 @@ next_op(struct eqml_wsdisplay *display)
 	return &s->ops[s->op_count++];
 }
 
+/* The size and the key of the mask for a paint. */
+static int
+draw_shape(const struct prepared *p, const struct eqml_draw *draw,
+    struct eqml_text_shape *shape)
+{
+	if (draw->text != NULL)
+		return eqml_text_shape(p->scene, p->values, draw->text, shape);
+	/* The keys of the texts are hashes, thus none of them is so small. */
+	*shape = (struct eqml_text_shape){ .width = draw->shape_width,
+	    .height = draw->shape_height, .key = draw->radius };
+	return 0;
+}
+
 /* Return nonzero if the hardware has the source of a draw, or can get it. */
 static int
 can_draw(const struct eqml_surface *s, const struct prepared *p,
@@ -431,24 +446,23 @@ can_draw(const struct eqml_surface *s, const struct prepared *p,
 		    s->can_paint);
 	if (!s->can_paint)
 		return 0;
-	if (draw->text == NULL)
+	if (draw->text == NULL && draw->radius == 0)
 		return s->solid != SIZE_MAX;
-	return s->texts != SIZE_MAX &&
-	    eqml_text_shape(p->scene, p->values, draw->text, &shape) == 0 &&
-	    shape.width * shape.height <= s->text_size;
+	return s->masks != SIZE_MAX && draw_shape(p, draw, &shape) == 0 &&
+	    shape.width * shape.height <= s->mask_size;
 }
 
-/* Find the mask of a text, or draw it. If there is no more room, all masks go,
+/* Find the mask for a paint, or draw it. If there is no more room, all masks go,
  * after the hardware has used them. */
 static int
-find_text(struct eqml_wsdisplay *display, const struct prepared *p,
-    const struct eqml_text *text, uint32_t *pitch, uint64_t *offset)
+find_mask(struct eqml_wsdisplay *display, const struct prepared *p,
+    const struct eqml_draw *draw, uint32_t *pitch, uint64_t *offset)
 {
 	struct eqml_surface *s = display->surface;
 	struct eqml_text_shape shape;
 	size_t i, size;
 
-	if (eqml_text_shape(p->scene, p->values, text, &shape) == -1)
+	if (draw_shape(p, draw, &shape) == -1)
 		return -1;
 	size = shape.width * shape.height;
 	*pitch = (uint32_t)shape.width;
@@ -459,23 +473,27 @@ find_text(struct eqml_wsdisplay *display, const struct prepared *p,
 			*offset = s->offset + s->drawn[i].offset;
 			return 0;
 		}
-	if (s->drawn_count == MAX_TEXTS || size > s->text_size - s->text_used) {
+	if (s->drawn_count == MAX_MASKS || size > s->mask_size - s->mask_used) {
 		if (submit(display) == -1)
 			return -1;
 		s->drawn_count = 0;
-		s->text_used = 0;
+		s->mask_used = 0;
 	}
-	*offset = s->offset + s->texts + s->text_used;
-	if (eqml_text_mask(p->scene, p->values, text,
-	    s->map + s->texts + s->text_used, shape.width) == -1)
+	*offset = s->offset + s->masks + s->mask_used;
+	if (draw->text == NULL)
+		eqml_round_mask(draw->shape_width, draw->shape_height,
+		    draw->radius, s->map + s->masks + s->mask_used,
+		    shape.width);
+	else if (eqml_text_mask(p->scene, p->values, draw->text,
+	    s->map + s->masks + s->mask_used, shape.width) == -1)
 		return -1;
-	s->drawn[s->drawn_count++] = (struct drawn_text){ .key = shape.key,
+	s->drawn[s->drawn_count++] = (struct drawn_mask){ .key = shape.key,
 	    .width = shape.width, .height = shape.height,
-	    .offset = s->texts + s->text_used };
+	    .offset = s->masks + s->mask_used };
 	/* The next mask starts on a cache line of its own. */
-	s->text_used += (size + 63) & ~(size_t)63;
-	if (s->text_used > s->text_size)
-		s->text_used = s->text_size;
+	s->mask_used += (size + 63) & ~(size_t)63;
+	if (s->mask_used > s->mask_size)
+		s->mask_used = s->mask_size;
 	return 0;
 }
 
@@ -486,7 +504,7 @@ prepare(struct eqml_wsdisplay *display, const struct prepared *p)
 {
 	struct eqml_surface *s = display->surface;
 	const uint32_t pitch = (uint32_t)(display->stride / sizeof(uint16_t));
-	struct eqml_draw draws[MAX_DRAWS];
+	struct eqml_draw *draws = s->draws;
 	size_t i, count;
 
 	count = eqml_compose_region(p->scene, p->values, &p->region, draws,
@@ -519,8 +537,8 @@ prepare(struct eqml_wsdisplay *display, const struct prepared *p)
 			    ((uint64_t)draw->source_y * draw->bitmap->width +
 			    draw->source_x) * (draw->bitmap->alpha == NULL ?
 			    sizeof(uint16_t) : sizeof(uint32_t));
-		} else if (draw->text != NULL) {
-			if (find_text(display, p, draw->text, &op.src_pitch,
+		} else if (draw->text != NULL || draw->radius != 0) {
+			if (find_mask(display, p, draw, &op.src_pitch,
 			    &op.src) == -1)
 				return -1;
 			op.src += (uint64_t)draw->source_y * op.src_pitch +

@@ -81,11 +81,21 @@ set. The renderer uses a caller-owned line buffer and fixed-size per-text
 formatting state. It formats bound text only for rows intersecting that item
 and does not allocate a framebuffer or heap memory.
 
+A rectangle can have round corners (`radius`), with 16 samples for a pixel at the
+edge. `clip` of an item limits it to a part of the scene.
+
 Opaque rectangles and the background are filled with 32-bit writes. If an
 opaque rectangle or an opaque image covers the full width of the region on a
 row, the renderer does not draw the background and the earlier items on that
 row. Before the first row it lists up to 64 visible items that touch the region
 and looks only at these. The pixels are the same as with item-by-item painting.
+
+### Kerning
+
+A font of the SDK can have a table with the distances between its letters. Each
+letter has a class as the left and one as the right letter of a pair, and the table
+has 1/16 pixel for each two classes. Without the table each letter only has its
+advance.
 
 ### Translations
 
@@ -126,14 +136,51 @@ pixels of both types; `pixels` is NULL in a packed one.
 The compiler emits parent-first node descriptors and C callbacks for the
 supported QML handlers. Link `eqml_input.c` when the scene has a `program`.
 `eqml_ui_create()` allocates one instance, its node placements, draw list and
-string slots. Nodes and strings are bounded to 256 each. Each mutable slot
-holds up to 255 printable ASCII bytes. Destroy the instance with
+string slots. A scene has at most 2048 nodes and 1024 slots. Each slot
+holds up to 255 bytes of UTF-8. The rest of a slot is cleared when its text
+becomes shorter. Destroy the instance with
 `eqml_ui_destroy()`. It owns neither the input device nor the display.
 
 An application can register a callback with `eqml_ui_set_signal_handler()`
-to receive named, parameterless signals from QML. The callback runs on the
+to receive named signals from QML. `eqml_ui_argument()` gives the integers of a
+signal during the callback. The callback runs on the
 event-loop thread. It can queue work for that loop and its context must
 remain valid while registered. The logging callback handles diagnostic text.
+
+### Properties and bindings
+
+A scene can have integer, boolean and color properties, and string ones, which
+are slots. The application writes them with `eqml_ui_set_int()` and
+`eqml_ui_set()`. The compiler puts all expressions that use a property, a press, a
+flickable or the language into one function (`update`). The Runtime calls it
+before the next picture, the next input or the next question about the scene, and
+only for what changed. An expression sets a node with the same functions that the
+application has: `eqml_ui_set_visible()`, `eqml_ui_set_color()`,
+`eqml_ui_set_size()`, `eqml_ui_set_label()`, `eqml_ui_animate()`. Do not use these
+for a node that has a binding for the same thing.
+
+### Columns, rows and lists
+
+An `EQML_NODE_COLUMN` or `EQML_NODE_ROW` places its children one after the other
+and takes their size. A hidden child, or one without a size, takes no place. The
+Runtime computes this again after a change of a size, a text or a visibility.
+
+`clip` of a node limits what its children show, and where they get input.
+
+An `EQML_NODE_FLICKABLE` shows a part of its content, which moves up and down with
+the finger. A press goes to the area under the finger first. After a movement of
+10 pixels (`eqml_ui_set_drag_distance()`) the flickable takes it: the area gets
+`EQML_CANCELED` and no click. An area with `keep_press` keeps it, for example a
+slider. After a quick lift the content continues and slows down, with the speeds of
+Qt Quick: at most 2500 pixels per second, and 1500 less each second. It stops at
+its ends. A touch during this time stops it and does nothing else.
+`eqml_ui_content_y()` and `eqml_ui_set_content_y()` read and write the place, and
+`eqml_ui_bar_y()` and `eqml_ui_bar_height()` give a scroll bar.
+
+A frame leaves out hidden nodes together with all that is in them, so that many
+hidden pages cost little.
+
+### Nodes
 
 An `EQML_NODE_ITEM` groups children and contributes geometry without painting.
 Opacity multiplies through the parent chain. A fully transparent MouseArea
@@ -149,7 +196,8 @@ operation, `eqml_ui_timeout()` and `eqml_ui_tick()`. A timeout of -1 means no
 timer is pending. A pointer or tick result of 1 requests redraw, 0 leaves
 the frame as is, and -1 reports an error through `errno`. The single-contact
 profile ends hover on lift. It supports bounded, smoothed drag, a 10-pixel
-motion threshold, double tap within 400 ms, and an 800-ms hold. The program
+motion threshold, double tap within 400 ms, and an 800-ms hold (`hold_ms` of a
+node changes it). The program
 selects which handlers receive those gestures. Map physical screen coordinates
 to the viewport before dispatch, including while dragging off its edge.
 
@@ -253,8 +301,9 @@ together. Call the flush after `eqml_ui_present()`; without the hardware it does
 nothing. The scene, the values and the line buffer must stay valid until then.
 `eqml_compose_region()` makes the list of draws. The hardware draws images,
 rectangles and texts, also translucent ones. The CPU makes a mask of the letters
-only when a text changes. The CPU draws a region into the back picture if it has
-an image that is not in the compiled scene, or more than 32 layers. It also does
+only when a text changes. A rectangle with round corners is a mask, too: a small
+one in full, and a large one only at its upper and lower end. The CPU draws a region into the back picture if it has
+an image that is not in the compiled scene, or more than 256 draws. It also does
 this for texts and for layers without their own alpha if the kernel is older and
 has no `WSCOMPOSE_MASK`. The hardware can round a blended color channel by one step to
 the other side. If the hardware fails, the CPU draws the prepared regions again,
@@ -306,8 +355,9 @@ make -C qml/tests test \
 The fixture checks changed pixels for values `21` and `-8`, `INT32_MIN`,
 failure propagation, all printable glyphs, ordered mixed Rectangle/Text
 painting, parent-relative text centering, rectangle clipping and zero-size
-rectangles. It also compares random layers and random text with a
-simple reference painter. Compile the EmberBSD backend
+rectangles. It also compares random layers, round corners, clips and random text
+with a simple reference painter, and the changed parts of a random list with the
+full picture. Compile the EmberBSD backend
 with the target compiler and the matching target sysroot, for example:
 
 ```sh
