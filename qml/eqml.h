@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define EQML_SCENE_ABI 6
+#define EQML_SCENE_ABI 7
 
 enum {
 	EQML_HCENTER = 1,
@@ -17,6 +17,38 @@ enum {
 struct eqml_int {
 	const char *name;
 	int32_t initial;
+};
+
+/* A font of one size, which the SDK makes from a font file. A glyph has rows of
+ * 4 bits for a pixel, the left one in the high bits, and each row starts at a
+ * byte. top is the distance from the top of the line, and advance is in 1/64
+ * pixel. */
+struct eqml_glyph {
+	uint16_t code;
+	uint16_t advance;
+	uint8_t width, height;
+	int8_t left, top;
+	uint32_t offset;
+};
+struct eqml_font {
+	const struct eqml_glyph *glyphs; /* in the order of the codes */
+	size_t glyph_count;
+	const uint8_t *pixels;
+	uint8_t line_height;
+};
+
+enum eqml_wrap { EQML_NO_WRAP, EQML_WORD_WRAP, EQML_WRAP };
+enum eqml_align { EQML_ALIGN_LEFT, EQML_ALIGN_HCENTER, EQML_ALIGN_RIGHT };
+
+/* The lines of a text, as in the QML type Text. All zero: one line for each line
+ * of the text, in the bitmap font. */
+struct eqml_layout {
+	const struct eqml_font *font; /* NULL: the bitmap font */
+	uint16_t width; /* of the box, or 0: as wide as the longest line */
+	uint8_t line_height; /* 0: that of the font */
+	uint8_t max_lines; /* 0: no limit */
+	uint8_t align, wrap; /* enum eqml_align and eqml_wrap */
+	uint8_t elide; /* a line that is too long ends with "…" */
 };
 
 struct eqml_text {
@@ -33,6 +65,9 @@ struct eqml_text {
 	uint8_t glyph_width; /* zero selects the square bitmap cell */
 	const char *context; /* not NULL: translate the prefix */
 	const char *disambiguation;
+	struct eqml_layout layout;
+	/* The size of eqml_text_shape(), or zero if nobody measured the text. */
+	uint16_t shape_width, shape_height;
 };
 
 /* The translations of a program, which the SDK makes from the TS files of Qt
@@ -65,7 +100,7 @@ __attribute__((format_arg(2)))	/* so that the compiler checks printf() */
 const char *eqml_translate(const char *context, const char *source,
     const char *disambiguation);
 /* Take one letter of a UTF-8 string. Return its size in bytes, or 0 for a wrong
- * sequence or a control character. */
+ * sequence or a control character other than a new line. */
 size_t eqml_next_letter(const char *, uint32_t *code);
 
 enum eqml_item_kind {
@@ -188,7 +223,8 @@ struct eqml_draw {
 };
 
 /* Describe a region as draws in sequence, which give the picture that
- * eqml_render_region() gives. A copy uses a bitmap without alpha. Return the
+ * eqml_render_region() gives, but for the shade where two letters of a text
+ * touch. A copy uses a bitmap without alpha. Return the
  * number of draws, or 0 if the region needs more than the limit or is not
  * correct. */
 size_t eqml_compose_region(const struct eqml_scene *, const int32_t *values,
@@ -199,10 +235,15 @@ size_t eqml_compose_region(const struct eqml_scene *, const int32_t *values,
 struct eqml_text_shape { size_t width, height; uint64_t key; };
 int eqml_text_shape(const struct eqml_scene *, const int32_t *values,
     const struct eqml_text *, struct eqml_text_shape *);
-/* Write a text as a mask: 255 in the letters and 0 around them. line has
- * storage for one row of the text. Return 0, or -1 with errno set. */
+/* Write a text as a mask: 255 in the letters, 0 around them, and values between
+ * at the edges. The mask has the size of the shape, and a row starts every pitch
+ * bytes. Return 0, or -1 with errno set. */
 int eqml_text_mask(const struct eqml_scene *, const int32_t *values,
-    const struct eqml_text *, uint16_t *line, size_t line_pixels,
-    uint8_t *mask, size_t pitch);
+    const struct eqml_text *, uint8_t *mask, size_t pitch);
+/* Draw a text without a binding at its x and y into a picture of the caller,
+ * which has pitch pixels in a row. Only the pixels in the region change. Return
+ * 0, or -1 with errno set. */
+int eqml_text_draw(const struct eqml_text *, uint16_t *pixels, size_t pitch,
+    const struct eqml_region *);
 
 #endif /* EQML_H */

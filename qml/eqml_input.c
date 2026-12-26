@@ -18,7 +18,11 @@ struct placement {
 	const struct eqml_bitmap *bitmap;
 	int32_t x, y, width, height;
 	int32_t local_x, local_y;
-	int32_t old_text_width;
+	/* A label in the language of the user and its size. The height is zero
+	 * before the next measurement. */
+	const char *text;
+	uint16_t text_width, text_height;
+	int32_t old_text_width, old_text_height;
 	uint8_t transparency, hidden, visible, visiting, ready;
 	uint8_t local_transparency;
 	uint8_t text_changed, text_set;
@@ -125,22 +129,36 @@ label(const struct eqml_ui *ui, const struct eqml_node *node)
 	return initial_text(node);
 }
 
-static int
-cell_width(const struct eqml_node *node)
+static struct eqml_text
+node_text(const struct eqml_ui *ui, size_t index)
 {
-	return (node->pixel_size + 1) / 2;
+	const struct eqml_node *n = &ui->program->nodes[index];
+	const struct placement *p = &ui->places[index];
+
+	return (struct eqml_text){ .binding = -1, .x = p->x, .y = p->y,
+	    .prefix = p->text, .pixel_size = n->pixel_size,
+	    .glyph_width = (uint8_t)((n->pixel_size + 1) / 2),
+	    .color = n->color, .layout = n->layout,
+	    .shape_width = p->text_width, .shape_height = p->text_height };
 }
 
-static int32_t
-label_width(const struct eqml_node *node, const char *text)
+/* The labels change much less often than their places. */
+static int
+measure_text(struct eqml_ui *ui, size_t index)
 {
-	int cell = cell_width(node), spacing = (cell + 7) / 8;
-	size_t length = 0;
+	struct placement *p = &ui->places[index];
+	struct eqml_text_shape shape;
+	struct eqml_text text;
 
-	for (; *text != '\0'; text++)
-		length += ((unsigned char)*text & 0xc0) != 0x80;
-
-	return length != 0 ? (int32_t)length * (cell + spacing) - spacing : 0;
+	if (p->text_height != 0)
+		return 0;
+	p->text = label(ui, &ui->program->nodes[index]);
+	text = node_text(ui, index);
+	if (eqml_text_shape(NULL, NULL, &text, &shape) == -1)
+		return -1;
+	p->text_width = (uint16_t)shape.width;
+	p->text_height = (uint16_t)shape.height;
+	return 0;
 }
 
 static int
@@ -162,10 +180,12 @@ place(struct eqml_ui *ui, size_t index)
 	p->width = node->width;
 	p->height = node->height;
 	if (node->kind == EQML_NODE_TEXT) {
+		if (measure_text(ui, index) == -1)
+			return -1;
 		if (p->width == 0)
-			p->width = label_width(node, label(ui, node));
+			p->width = p->text_width;
 		if (p->height == 0)
-			p->height = node->pixel_size;
+			p->height = p->text_height;
 	}
 	if (node->parent >= 0) {
 		if (place(ui, (size_t)node->parent) == -1)
@@ -308,14 +328,13 @@ track_placement(struct eqml_ui *ui, const struct eqml_item *old,
 	    old->transparency == p->transparency)
 		return;
 	if (n->kind == EQML_NODE_TEXT) {
-		width = text_changed ? p->old_text_width :
-		    label_width(n, label(ui, n));
-		height = n->pixel_size;
+		width = text_changed ? p->old_text_width : p->text_width;
+		height = text_changed ? p->old_text_height : p->text_height;
 		if (old->transparency != 255)
 			include_damage(ui, x, y, width, height);
 		if (p->transparency != 255)
-			include_damage(ui, p->x, p->y,
-			    label_width(n, label(ui, n)), height);
+			include_damage(ui, p->x, p->y, p->text_width,
+			    p->text_height);
 		return;
 	} else {
 		width = n->width;
@@ -367,10 +386,7 @@ eqml_ui_frame(struct eqml_ui *ui)
 			    .y = p->y, .bitmap = p->bitmap };
 		} else {
 			item->kind = EQML_TEXT;
-			item->data.text = (struct eqml_text){ .binding = -1,
-			    .x = p->x, .y = p->y, .prefix = label(ui, n),
-			    .pixel_size = n->pixel_size, .glyph_width = (uint8_t)cell_width(n),
-			    .color = n->color };
+			item->data.text = node_text(ui, i);
 		}
 	}
 	ui->frame.item_count = count;
@@ -766,7 +782,9 @@ set_string(struct eqml_ui *ui, size_t slot, const char *value)
 			const struct eqml_node *n = &ui->program->nodes[i];
 			if (n->kind == EQML_NODE_TEXT && n->text_slot == (int)slot) {
 				ui->places[i].old_text_width =
-				    label_width(n, label(ui, n));
+				    ui->places[i].text_width;
+				ui->places[i].old_text_height =
+				    ui->places[i].text_height;
 				ui->places[i].text_changed = 1;
 			}
 		}
@@ -775,6 +793,9 @@ set_string(struct eqml_ui *ui, size_t slot, const char *value)
 		clear_text_changes(ui);
 		return -1;
 	}
+	for (i = 0; i < ui->program->node_count; ++i)
+		if (ui->program->nodes[i].text_slot == (int)slot)
+			ui->places[i].text_height = 0;
 	if (eqml_ui_frame(ui) == NULL) {
 		full_damage(ui);
 		clear_text_changes(ui);
@@ -824,6 +845,8 @@ eqml_ui_retranslate(struct eqml_ui *ui)
 
 	if (ui == NULL)
 		return invalid();
+	for (i = 0; i < ui->program->node_count; i++)
+		ui->places[i].text_height = 0;
 	for (i = 0; i < ui->program->node_count; i++) {
 		const struct eqml_node *n = &ui->program->nodes[i];
 

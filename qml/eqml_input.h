@@ -86,6 +86,7 @@ struct eqml_node {
 	const struct eqml_bitmap *bitmap;
 	const char *context;	/* not NULL: translate the text */
 	const char *disambiguation;
+	struct eqml_layout layout;	/* of a text */
 };
 
 /* One step of a track. A pause holds the current value and ignores "to". */

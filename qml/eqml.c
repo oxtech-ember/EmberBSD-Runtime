@@ -21,6 +21,7 @@ struct text_run {
 	size_t number_length;
 	size_t suffix_length;
 	size_t length;
+	int32_t width, height;	/* in pixels, after measure() */
 };
 
 static const struct eqml_translations *translations;
@@ -110,6 +111,8 @@ eqml_next_letter(const char *string, uint32_t *code)
 			return 0;
 		*code = *code << 6 | (s[i] & 0x3fU);
 	}
+	if (more == 0 && *code == '\n')
+		return 1;
 	if (*code < least[more] || (*code >= 0x7f && *code < 0xa0) ||
 	    (*code >= 0xd800 && *code < 0xe000) || *code > 0x10ffff)
 		return 0;
@@ -147,6 +150,8 @@ find_glyph(uint32_t code)
 	size_t low = 0;
 	size_t high = sizeof(eqml_font8x8_more) / sizeof(eqml_font8x8_more[0]);
 
+	if (code < 0x20)
+		code = 0x20;
 	if (code < 0x7f)
 		return eqml_font8x8[code - 0x20];
 	while (low < high) {
@@ -181,13 +186,15 @@ format_integer(int32_t value, char number[11], size_t *length)
 }
 
 static int
-prepare_run(const struct eqml_scene *scene, const struct eqml_text *text,
+read_run(const struct eqml_scene *scene, const struct eqml_text *text,
     const int32_t *values, struct text_run *run)
 {
 	size_t i;
 
 	if (text->pixel_size < 7 || text->pixel_size > 64 || text->glyph_width > 64 ||
-	    (text->anchors & ~(EQML_HCENTER | EQML_VCENTER)) != 0) {
+	    (text->anchors & ~(EQML_HCENTER | EQML_VCENTER)) != 0 ||
+	    text->layout.align > EQML_ALIGN_RIGHT ||
+	    text->layout.wrap > EQML_WRAP) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -245,6 +252,212 @@ run_letter(const struct text_run *run, size_t *place)
 	return string == run->number ? (uint32_t)string[at] : code;
 }
 
+static const struct eqml_glyph *
+font_glyph(const struct eqml_font *font, uint32_t code)
+{
+	size_t low = 0, high = font->glyph_count;
+
+	while (low < high) {
+		const size_t middle = low + (high - low) / 2;
+		const struct eqml_glyph *g = &font->glyphs[middle];
+
+		if (g->code == code)
+			return g;
+		if (g->code < code)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	if (code == 0xa0)
+		return font_glyph(font, ' ');
+	return code == '?' ? NULL : font_glyph(font, '?');
+}
+
+static int32_t
+bitmap_cell(const struct eqml_text *text)
+{
+	return text->glyph_width ? text->glyph_width : text->pixel_size;
+}
+
+/* Distances along a line are in 1/64 pixel. */
+#define FINE 64
+
+static int32_t
+letter_advance(const struct eqml_text *text, uint32_t code)
+{
+	const struct eqml_glyph *g;
+
+	if (text->layout.font == NULL)
+		return (bitmap_cell(text) + (bitmap_cell(text) + 7) / 8) *
+		    FINE;
+	g = font_glyph(text->layout.font, code);
+	return g != NULL ? g->advance : 0;
+}
+
+/* The bitmap font has a space between its letters, but not after the last. */
+static int32_t
+after_last(const struct eqml_text *text)
+{
+	return text->layout.font == NULL ?
+	    (bitmap_cell(text) + 7) / 8 * FINE : 0;
+}
+
+static int32_t
+line_height(const struct eqml_text *text)
+{
+	if (text->layout.line_height != 0)
+		return text->layout.line_height;
+	return text->layout.font != NULL ? text->layout.font->line_height :
+	    text->pixel_size + (text->pixel_size + 7) / 8;
+}
+
+/* The rows of the letters of a line. Lines can be nearer than this. */
+static int32_t
+letter_rows(const struct eqml_text *text)
+{
+	return text->layout.font != NULL ? text->layout.font->line_height :
+	    text->pixel_size;
+}
+
+#define DOTS 0x2026
+
+/* One line of a text: letters from a place in bytes. */
+struct text_line {
+	size_t place, letters;
+	int32_t width;	/* in pixels, at the end of next_line() */
+	int dots;	/* the line ends with "…" */
+	/* The start of the next line, if there is one. */
+	size_t next_place, next_letter;
+	int more;
+};
+
+/* Before the first line. Also an empty text has a line. */
+#define NO_LINE (struct text_line){ .more = 1 }
+
+/* Move to the next line, the one with this number from 0. Return 0 after the
+ * last one. */
+static int
+next_line(const struct text_run *run, const struct eqml_text *text,
+    struct text_line *line, unsigned int number)
+{
+	const struct eqml_layout *layout = &text->layout;
+	const int last = layout->max_lines != 0 &&
+	    number + 1U >= layout->max_lines;
+	const int wrap = layout->width == 0 || (last && layout->elide) ?
+	    EQML_NO_WRAP :
+	    layout->wrap;
+	const int elide = layout->elide && layout->width != 0 &&
+	    wrap == EQML_NO_WRAP;
+	const int32_t space = after_last(text);
+	const int32_t dots = elide ? letter_advance(text, DOTS) : 0;
+	const int32_t limit = layout->width * FINE + space;
+	size_t place = line->next_place, letter = line->next_letter;
+	/* The part before the last spaces, and the part that dots can follow. */
+	struct text_line word = { .more = 0 }, cut = { .more = 0 };
+	uint32_t before = 0;
+
+	if (!line->more)
+		return 0;
+	*line = (struct text_line){ .place = place };
+	while (letter < run->length) {
+		size_t after = place;
+		const uint32_t code = run_letter(run, &after);
+		const int32_t advance = letter_advance(text, code);
+
+		if (code == '\n') {
+			place = after;
+			letter++;
+			line->more = 1;
+			break;
+		}
+		if (code == ' ' && before != ' ') {
+			word = *line;
+			word.more = 1;
+		}
+		if (wrap != EQML_NO_WRAP && code != ' ' && line->letters != 0 &&
+		    line->width + advance > limit) {
+			if (word.more) {
+				/* The spaces between the lines do not count. */
+				*line = word;
+				place = word.next_place;
+				letter = word.next_letter;
+				break;
+			}
+			if (wrap == EQML_WRAP) {
+				line->more = 1;
+				break;
+			}
+		}
+		if (elide && line->width + dots <= limit)
+			cut = *line;
+		line->width += advance;
+		line->letters++;
+		letter++;
+		place = after;
+		before = code;
+		if (code == ' ') {
+			word.next_place = place;
+			word.next_letter = letter;
+		}
+	}
+	line->next_place = place;
+	line->next_letter = letter;
+	/* A text that continues after the last line is also too long. */
+	if (elide && (line->width > limit || (last && line->more))) {
+		if (line->width + dots > limit) {
+			line->letters = cut.letters;
+			line->width = cut.width;
+		}
+		line->width += dots;
+		line->dots = 1;
+	}
+	if (last)
+		line->more = 0;
+	line->width = line->width > space ?
+	    (line->width - space + FINE - 1) / FINE : 0;
+	return 1;
+}
+
+/* Find the size of a text: that of its lines or, for a box, its width. */
+static void
+measure(struct text_run *run, const struct eqml_text *text)
+{
+	struct text_line line = NO_LINE;
+	unsigned int lines = 0;
+
+	if (text->shape_height != 0) {
+		run->width = text->shape_width;
+		run->height = text->shape_height;
+		return;
+	}
+	run->width = 0;
+	while (next_line(run, text, &line, lines)) {
+		if (line.width > run->width)
+			run->width = line.width;
+		lines++;
+	}
+	if (text->layout.width != 0)
+		run->width = text->layout.width;
+	/* The last line has all of its letters, also if the lines are near. */
+	run->height = (int32_t)(lines - 1) * line_height(text) +
+	    (text->layout.line_height > letter_rows(text) ?
+	    text->layout.line_height : letter_rows(text));
+}
+
+static int
+prepare_run(const struct eqml_scene *scene, const struct eqml_text *text,
+    const int32_t *values, struct text_run *run)
+{
+	if (read_run(scene, text, values, run) == -1)
+		return -1;
+	measure(run, text);
+	if (run->width > UINT16_MAX || run->height > UINT16_MAX) {
+		errno = E2BIG;
+		return -1;
+	}
+	return 0;
+}
+
 static int
 validate_scene(const struct eqml_scene *scene, const int32_t *values,
 	const uint16_t *line, size_t line_pixels, eqml_write_row_fn write_row)
@@ -279,23 +492,12 @@ validate_scene(const struct eqml_scene *scene, const int32_t *values,
 }
 
 static int64_t
-text_width(const struct text_run *run, const struct eqml_text *text)
-{
-	int64_t cell = text->glyph_width ? text->glyph_width : text->pixel_size;
-	int64_t spacing = (cell + 7) / 8;
-
-	if (run->length == 0)
-		return 0;
-	return (int64_t)run->length * (cell + spacing) - spacing;
-}
-
-static int64_t
-text_top(const struct eqml_text *text)
+text_top(const struct eqml_text *text, const struct text_run *run)
 {
 	int64_t top = text->y;
 
 	if ((text->anchors & EQML_VCENTER) != 0)
-		top += ((int64_t)text->parent_height - text->pixel_size) / 2;
+		top += ((int64_t)text->parent_height - run->height) / 2;
 	return top;
 }
 
@@ -305,7 +507,7 @@ text_left(const struct eqml_text *text, const struct text_run *run)
 	int64_t left = text->x;
 
 	if ((text->anchors & EQML_HCENTER) != 0)
-		left += ((int64_t)text->parent_width - text_width(run, text)) / 2;
+		left += ((int64_t)text->parent_width - run->width) / 2;
 	return left;
 }
 
@@ -380,8 +582,8 @@ struct near_items {
 
 /* List the visible items that touch the region. A long list is not worth it. */
 static void
-find_near_items(const struct eqml_scene *scene, const struct eqml_region *region,
-    struct near_items *near)
+find_near_items(const struct eqml_scene *scene, const int32_t *values,
+    const struct eqml_region *region, struct near_items *near)
 {
 	size_t i;
 
@@ -404,8 +606,21 @@ find_near_items(const struct eqml_scene *scene, const struct eqml_region *region
 			top = item->data.image.y;
 			height = item->data.image.bitmap->height;
 		} else {
-			top = text_top(&item->data.text);
-			height = item->data.text.pixel_size;
+			const struct eqml_text *text = &item->data.text;
+			struct text_run run = { .width = text->shape_width,
+			    .height = text->shape_height };
+
+			/* The caller finds the error again. */
+			if (run.height == 0 && prepare_run(scene, text, values,
+			    &run) == -1) {
+				top = region->y;
+				height = region->height;
+			} else {
+				top = text_top(text, &run);
+				height = run.height;
+				left = text_left(text, &run);
+				width = run.width;
+			}
 		}
 		if (left >= region->x + region->width || left + width <= region->x ||
 		    top >= region->y + region->height || top + height <= region->y)
@@ -589,67 +804,157 @@ draw_image_row(const struct eqml_region *region, const struct eqml_image *img,
 	}
 }
 
-static void
-draw_text_row(const struct eqml_region *region, const struct eqml_text *text,
-	const struct text_run *run, int64_t left, int64_t top, uint16_t y,
-	uint16_t *line, uint8_t transparency)
-{
-	int64_t local_y = (int64_t)y - top;
-	int64_t advance, spacing;
-	size_t character, place = 0;
-	unsigned int pixel_size = text->pixel_size;
-	unsigned int cell = text->glyph_width ? text->glyph_width : pixel_size;
-	unsigned int source_y, source_y_end, y_index, x;
-	uint8_t columns[64];
+/* Where the letters go: a row of pixels that take a color, or of a mask. Only
+ * the columns from first to end change. */
+struct text_target {
+	uint16_t *line;		/* or NULL */
+	uint8_t *mask;
+	int64_t first, end;
+	uint16_t color;
+	uint8_t transparency;
+};
 
-	if (local_y < 0 || local_y >= pixel_size || run->length == 0)
+static inline void
+put_pixel(const struct text_target *to, int64_t x, unsigned int alpha)
+{
+	if (to->line == NULL) {
+		if (alpha > to->mask[x])
+			to->mask[x] = (uint8_t)alpha;
 		return;
-	spacing = (cell + 7) / 8;
-	advance = cell + spacing;
-	/* The glyph rows and columns that this row of pixels samples. */
-	if (pixel_size == 7) {
-		source_y = (unsigned int)local_y * 8 / 7;
-		source_y_end = ((unsigned int)local_y + 1) * 8 / 7;
-	} else {
-		source_y = ((unsigned int)local_y * 2 + 1) * 8 /
-		    (pixel_size * 2);
-		source_y_end = source_y + 1;
 	}
-	for (x = 0; x < cell; x++) {
+	if (to->transparency != 0)
+		alpha = divide255(alpha * (255U - to->transparency));
+	to->line[x] = blend565(to->line[x], to->color, 255U - alpha);
+}
+
+/* The rows and columns of the 8 x 8 bitmap that a row of pixels samples. */
+struct bitmap_sample {
+	unsigned int cell, y, y_end;
+	uint8_t columns[64];
+};
+
+static void
+sample_bitmap(const struct eqml_text *text, unsigned int row,
+    struct bitmap_sample *sample)
+{
+	const unsigned int size = text->pixel_size;
+	const unsigned int cell = (unsigned int)bitmap_cell(text);
+
+	sample->cell = cell;
+	if (size == 7) {
+		sample->y = row * 8 / 7;
+		sample->y_end = (row + 1) * 8 / 7;
+	} else {
+		sample->y = (row * 2 + 1) * 8 / (size * 2);
+		sample->y_end = sample->y + 1;
+	}
+	for (unsigned int x = 0; x < cell; x++) {
 		if (cell < 8)
-			columns[x] = (uint8_t)((1U << (x + 1) * 8 / cell) -
-			    (1U << x * 8 / cell));
+			sample->columns[x] = (uint8_t)((1U << (x + 1) * 8 /
+			    cell) - (1U << x * 8 / cell));
 		else
-			columns[x] = (uint8_t)(1U << (x * 2 + 1) * 8 /
+			sample->columns[x] = (uint8_t)(1U << (x * 2 + 1) * 8 /
 			    (cell * 2));
 	}
-	for (character = 0; character < run->length; character++,
-	    left += advance) {
-		const uint8_t *glyph;
-		unsigned int bits = 0, first = 0, last = cell;
-		uint32_t code;
+}
 
-		if (left >= region->x + region->width)
-			break;
-		code = run_letter(run, &place);
-		if (left + cell <= region->x)
-			continue;
-		glyph = find_glyph(code);
-		for (y_index = source_y; y_index < source_y_end; y_index++)
-			bits |= glyph[y_index];
-		if (bits == 0)
-			continue;
-		if (left < region->x)
-			first = (unsigned int)(region->x - left);
-		if (left + cell > region->x + region->width)
-			last = (unsigned int)(region->x + region->width - left);
-		for (x = first; x < last; x++) {
-			uint16_t *pixel;
+static void
+draw_bitmap_letter(const struct bitmap_sample *sample, uint32_t code,
+    int64_t left, const struct text_target *to)
+{
+	const uint8_t *glyph = find_glyph(code);
+	unsigned int bits = 0;
 
-			if ((bits & columns[x]) == 0)
-				continue;
-			pixel = &line[(int32_t)left + (int32_t)x];
-			*pixel = blend565(*pixel, text->color, transparency);
+	for (unsigned int y = sample->y; y < sample->y_end; y++)
+		bits |= glyph[y];
+	for (unsigned int x = 0; bits != 0 && x < sample->cell; x++)
+		if ((bits & sample->columns[x]) != 0 &&
+		    left + x >= to->first && left + x < to->end)
+			put_pixel(to, left + x, 255);
+}
+
+static void
+draw_glyph(const struct eqml_font *font, uint32_t code, int32_t row,
+    int64_t left, const struct text_target *to)
+{
+	const struct eqml_glyph *g = font_glyph(font, code);
+	const uint8_t *pixels;
+
+	if (g == NULL || row < g->top || row >= g->top + g->height)
+		return;
+	left += g->left;
+	pixels = font->pixels + g->offset +
+	    (size_t)(row - g->top) * ((g->width + 1U) / 2);
+	for (unsigned int x = 0; x < g->width; x++) {
+		const unsigned int value = x % 2 == 0 ? pixels[x / 2] >> 4 :
+		    pixels[x / 2] & 15U;
+
+		if (value != 0 && left + x >= to->first && left + x < to->end)
+			put_pixel(to, left + x, value * 17);
+	}
+}
+
+/* The lines that are above all of the next rows. */
+struct text_above {
+	struct text_line line;
+	unsigned int count;
+};
+#define NOTHING_ABOVE (struct text_above){ .line = NO_LINE }
+
+/* Draw the row of a text that is row pixels below its top. A caller that draws
+ * the rows from top to bottom keeps the lines above, which saves time. */
+static void
+draw_text_row(const struct eqml_text *text, const struct text_run *run,
+    int64_t left, int32_t row, struct text_above *above,
+    const struct text_target *to)
+{
+	const struct eqml_font *font = text->layout.font;
+	const int32_t height = line_height(text), rows = letter_rows(text);
+	struct text_line line = above->line;
+	struct text_target box = *to;
+
+	/* A pixel processor gets the mask of the box, so nothing is outside. */
+	if (box.first < left)
+		box.first = left;
+	if (box.end > left + run->width)
+		box.end = left + run->width;
+	/* Near lines have common rows. */
+	row -= (int32_t)above->count * height;
+	for (unsigned int number = above->count; row >= 0 &&
+	    next_line(run, text, &line, number); number++, row -= height) {
+		struct bitmap_sample sample;
+		int64_t x = left;
+		size_t place = line.place;
+
+		if (row >= rows) {
+			above->line = line;
+			above->count = number + 1;
+			continue;
+		}
+		if (font == NULL)
+			sample_bitmap(text, (unsigned int)row, &sample);
+		if (text->layout.align == EQML_ALIGN_HCENTER)
+			x += (run->width - line.width) / 2;
+		else if (text->layout.align == EQML_ALIGN_RIGHT)
+			x += run->width - line.width;
+		x *= FINE;
+		for (size_t i = 0; i < line.letters + (line.dots != 0); i++) {
+			const uint32_t code = i < line.letters ?
+			    run_letter(run, &place) : DOTS;
+			const int32_t advance = letter_advance(text, code);
+
+			/* Not a division: x can be negative. */
+			const int64_t at = (x + FINE / 2) >> 6;
+
+			/* No letter starts so far before its place. */
+			if (at >= box.end + 128)
+				break;
+			if (font != NULL)
+				draw_glyph(font, code, row, at, &box);
+			else if (at < box.end &&
+			    at + advance / FINE > box.first)
+				draw_bitmap_letter(&sample, code, at, &box);
+			x += advance;
 		}
 	}
 }
@@ -672,7 +977,7 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 	}
 	if (region->width == 0 || region->height == 0)
 		return 0;
-	find_near_items(scene, region, &near);
+	find_near_items(scene, values, region, &near);
 	for (y = region->y; y < region->y + region->height; y++) {
 		const ptrdiff_t cover = covering_item(&near, region, y,
 		    y + 1U);
@@ -717,17 +1022,22 @@ eqml_render_region(const struct eqml_scene *scene, const int32_t *values,
 			}
 			if (item->kind == EQML_TEXT) {
 				const struct eqml_text *text = &item->data.text;
+				const struct text_target to = { .line = line,
+				    .first = region->x,
+				    .end = region->x + region->width,
+				    .color = text->color,
+				    .transparency = item->transparency };
+				struct text_above above = NOTHING_ABOVE;
 				struct text_run run;
-				int64_t top = text_top(text);
+				int64_t row;
 
-				if ((int64_t)y < top ||
-				    (int64_t)y >= top + text->pixel_size)
-					continue;
-				/* Format only on rows touched by this glyph. */
 				if (prepare_run(scene, text, values, &run) == -1)
 					return -1;
-				draw_text_row(region, text, &run,
-				    text_left(text, &run), top, y, line, item->transparency);
+				row = y - text_top(text, &run);
+				if (row >= 0 && row < run.height)
+					draw_text_row(text, &run,
+					    text_left(text, &run), (int32_t)row,
+					    &above, &to);
 			}
 		}
 		errno = 0;
@@ -774,20 +1084,30 @@ hash_byte(uint64_t hash, unsigned int byte)
 }
 
 static uint64_t
+hash_number(uint64_t hash, uint64_t number, unsigned int bytes)
+{
+	for (; bytes-- > 0; number >>= 8)
+		hash = hash_byte(hash, number & 0xff);
+	return hash;
+}
+
+static uint64_t
 text_key(const struct text_run *run, const struct eqml_text *text)
 {
+	const struct eqml_layout *layout = &text->layout;
 	uint64_t hash = 0xcbf29ce484222325ULL;
 	size_t i, place = 0;
 
 	hash = hash_byte(hash, text->pixel_size);
 	hash = hash_byte(hash, text->glyph_width);
-	for (i = 0; i < run->length; i++) {
-		const uint32_t code = run_letter(run, &place);
-
-		hash = hash_byte(hash, code & 0xff);
-		hash = hash_byte(hash, code >> 8 & 0xff);
-		hash = hash_byte(hash, code >> 16);
-	}
+	hash = hash_number(hash, (uintptr_t)layout->font, sizeof(uintptr_t));
+	hash = hash_number(hash, layout->width, 2);
+	hash = hash_byte(hash, layout->line_height);
+	hash = hash_byte(hash, layout->max_lines);
+	hash = hash_byte(hash, layout->align | (unsigned int)layout->wrap << 2 |
+	    (layout->elide != 0 ? 16U : 0));
+	for (i = 0; i < run->length; i++)
+		hash = hash_number(hash, run_letter(run, &place), 3);
 	return hash;
 }
 
@@ -799,37 +1119,60 @@ eqml_text_shape(const struct eqml_scene *scene, const int32_t *values,
 
 	if (prepare_run(scene, text, values, &run) == -1)
 		return -1;
-	shape->width = (size_t)text_width(&run, text);
-	shape->height = text->pixel_size;
+	shape->width = (size_t)run.width;
+	shape->height = (size_t)run.height;
 	shape->key = text_key(&run, text);
 	return 0;
 }
 
 int
 eqml_text_mask(const struct eqml_scene *scene, const int32_t *values,
-    const struct eqml_text *text, uint16_t *line, size_t line_pixels,
-    uint8_t *mask, size_t pitch)
+    const struct eqml_text *text, uint8_t *mask, size_t pitch)
 {
-	struct eqml_text white = *text;
-	struct eqml_region all = { 0, 0, 0, text->pixel_size };
+	struct text_above above = NOTHING_ABOVE;
 	struct text_run run;
-	size_t width, x;
-	uint16_t y;
 
 	if (prepare_run(scene, text, values, &run) == -1)
 		return -1;
-	width = (size_t)text_width(&run, text);
-	if (width > line_pixels || width > pitch || width > UINT16_MAX) {
+	if ((size_t)run.width > pitch) {
 		errno = EINVAL;
 		return -1;
 	}
-	all.width = (uint16_t)width;
-	white.color = 0xffff;
-	for (y = 0; y < text->pixel_size; y++, mask += pitch) {
-		memset(line, 0, width * sizeof(*line));
-		draw_text_row(&all, &white, &run, 0, 0, y, line, 0);
-		for (x = 0; x < width; x++)
-			mask[x] = (uint8_t)line[x];
+	for (int32_t row = 0; row < run.height; row++, mask += pitch) {
+		const struct text_target to = { .mask = mask,
+		    .end = run.width };
+
+		memset(mask, 0, (size_t)run.width);
+		draw_text_row(text, &run, 0, row, &above, &to);
+	}
+	return 0;
+}
+
+int
+eqml_text_draw(const struct eqml_text *text, uint16_t *pixels, size_t pitch,
+    const struct eqml_region *region)
+{
+	struct text_target to = { .first = region->x,
+	    .end = region->x + region->width, .color = text->color };
+	struct text_above above = NOTHING_ABOVE;
+	struct text_run run;
+	int64_t left, top;
+
+	if (text->binding != -1 || (size_t)to.end > pitch) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (prepare_run(NULL, text, NULL, &run) == -1)
+		return -1;
+	left = text_left(text, &run);
+	top = text_top(text, &run);
+	for (uint32_t y = region->y; y < (uint32_t)region->y + region->height;
+	    y++) {
+		if (y < top || y >= top + run.height)
+			continue;
+		to.line = pixels + y * pitch;
+		draw_text_row(text, &run, left, (int32_t)(y - top), &above,
+		    &to);
 	}
 	return 0;
 }
@@ -852,7 +1195,7 @@ eqml_compose_region(const struct eqml_scene *scene, const int32_t *values,
 		if (scene->items[i].kind == EQML_IMAGE &&
 		    !eqml_bitmap_valid(scene->items[i].data.image.bitmap))
 			return 0;
-	find_near_items(scene, region, &near);
+	find_near_items(scene, values, region, &near);
 	cover = covering_item(&near, region, region->y,
 	    (unsigned int)region->y + region->height);
 	if (cover < 0)
@@ -887,21 +1230,20 @@ eqml_compose_region(const struct eqml_scene *scene, const int32_t *values,
 		} else if (item->kind == EQML_TEXT) {
 			const struct eqml_text *text = &item->data.text;
 			struct text_run run;
-			int64_t left, width;
+			int64_t left, top;
 
 			if (prepare_run(scene, text, values, &run) == -1)
 				return 0;
 			left = text_left(text, &run);
-			width = text_width(&run, text);
+			top = text_top(text, &run);
 			if (left < INT32_MIN || left > INT32_MAX ||
-			    width > UINT16_MAX)
+			    top < INT32_MIN || top > INT32_MAX)
 				return 0;
 			draw.kind = EQML_PAINT;
 			draw.color = text->color;
 			draw.text = text;
-			if (!clip_draw(region, (int32_t)left,
-			    (int32_t)text_top(text), (uint16_t)width,
-			    text->pixel_size, &draw))
+			if (!clip_draw(region, (int32_t)left, (int32_t)top,
+			    (uint16_t)run.width, (uint16_t)run.height, &draw))
 				continue;
 		} else
 			return 0;

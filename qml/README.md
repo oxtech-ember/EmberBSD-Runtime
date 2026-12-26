@@ -1,6 +1,6 @@
 # EmberBSD QML scene renderer
 
-This directory implements `EQML_SCENE_ABI 6`, the small target-side runtime
+This directory implements `EQML_SCENE_ABI 7`, the small target-side runtime
 contract for compiled static scenes and opt-in interactive scenes. The SDK compiler owns QML
 parsing and emits a C translation unit defining `const struct eqml_scene
 eqml_app` (or another selected public symbol). Runtime does not parse QML or
@@ -48,8 +48,15 @@ again. A text item with `binding == -1` displays its `prefix` as a literal
 displays `prefix`, the signed base-10 value, then `suffix`. `INT32_MIN` is
 supported.
 
-The renderer supports one-line UTF-8 text without control characters. The bitmap
-font has printable ASCII, the Russian letters and the signs `«»–—…°·`. Another
+Text is UTF-8 without control characters other than a new line. An item with a
+`layout` can have a font, a box with word wrap, an alignment, a distance of the
+lines, a limit of lines and dots at the end of a long line. These are the
+properties of the QML type `Text`. A `struct eqml_font` has one size of a font
+with 16 shades for a pixel, and the SDK makes it from a font file. Kerning and
+ligatures are not supported. `eqml_text_draw()` draws a text into a picture of
+the application, for example into a bitmap for `eqml_ui_set_bitmap()`.
+
+Without a font the renderer uses its bitmap font. It has printable ASCII, the Russian letters and the signs `«»–—…°·`. Another
 letter appears as `?`. A wrong UTF-8 sequence is an error (`EILSEQ`).
 Each literal part (`prefix` or `suffix`) is limited to 4096 bytes. Per-item transparency blends the source into the RGB565 scanline. The scene background is solid. Items paint in array
 order, so later items cover earlier ones. Pixels outside the scene are clipped.

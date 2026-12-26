@@ -377,7 +377,6 @@ compose_reference(const struct eqml_scene *scene, uint16_t *screen,
     const struct eqml_draw *draws, size_t count)
 {
 	static uint8_t mask[64 * 256];
-	uint16_t line[256];
 	size_t i;
 	unsigned int x, y;
 
@@ -401,8 +400,8 @@ compose_reference(const struct eqml_scene *scene, uint16_t *screen,
 			    d->source_x + d->width <= shape.width &&
 			    d->source_y + d->height <= shape.height);
 			memset(mask, 7, sizeof(mask));
-			assert(eqml_text_mask(scene, NULL, d->text, line, 256,
-			    mask, 256) == 0);
+			assert(eqml_text_mask(scene, NULL, d->text, mask,
+			    256) == 0);
 			assert(shape.width == 256 || mask[shape.width] == 7);
 		}
 		for (y = 0; y < d->height; y++) {
@@ -698,7 +697,7 @@ test_compose_limits(void)
 	assert(draws[1].kind == EQML_PAINT &&
 	    draws[1].text == &items[0].data.text);
 	/* The CPU reports a text that it cannot draw. */
-	items[0].data.text.prefix = "\n";
+	items[0].data.text.prefix = "\t";
 	assert(eqml_compose_region(&scene, NULL, &all, draws, 3) == 0);
 	items[0].data.text.prefix = "a";
 	items[0].data.text.pixel_size = 100;
@@ -712,7 +711,18 @@ test_compose_limits(void)
 static void
 test_text_masks(void)
 {
-	static const char *const words[] = { "A", "Hello", "37 %", "" };
+	static const char *const words[] = { "A", "Hello", "37 %", "",
+	    "Two\nlines", "ab ba  aab\n" };
+	/* Shades, and empty columns at the sides. */
+	static const uint8_t shades[] = { 0x1f, 0x80, 0xa3, 0x70, 0xff, 0x10 };
+	static const struct eqml_glyph glyphs[] = {
+		{ .code = ' ', .advance = 270 },
+		{ .code = '?', .width = 3, .height = 3, .advance = 330,
+		    .left = 1, .top = 2 },
+		{ .code = 'a', .width = 4, .height = 2, .advance = 300,
+		    .top = 5, .offset = 1 }
+	};
+	static const struct eqml_font font = { glyphs, 3, shades, 9 };
 	const struct eqml_int properties[] = { { "n", 0 } };
 	uint16_t line[256];
 	unsigned int round, x, y;
@@ -731,10 +741,18 @@ test_text_masks(void)
 		struct eqml_text_shape shape, other;
 		struct eqml_region region;
 		struct eqml_draw draws[2];
-		static uint8_t mask[64 * 1024];
+		static uint8_t mask[512 * 1024];
 		size_t count;
 
-		text->prefix = words[next_random(4)];
+		text->prefix = words[next_random(6)];
+		if (next_random(2) != 0)
+			text->layout = (struct eqml_layout){
+			    .font = next_random(4) != 0 ? &font : NULL,
+			    .width = (uint16_t)next_random(60),
+			    .align = (uint8_t)next_random(3),
+			    .wrap = (uint8_t)next_random(3),
+			    .elide = (uint8_t)next_random(2),
+			    .max_lines = (uint8_t)next_random(3) };
 		text->binding = next_random(2) != 0 ? 0 : -1;
 		text->suffix = "s";
 		text->x = (int32_t)next_random(WIDTH) - 20;
@@ -751,12 +769,8 @@ test_text_masks(void)
 		assert(eqml_text_shape(&scene, values, text, &shape) == 0);
 		count = eqml_compose_region(&scene, values, &region, draws, 2);
 		assert(count == 1 || count == 2);
-		{
-			uint16_t wide[1024];
-
-			assert(shape.width <= 1024 && eqml_text_mask(&scene,
-			    values, text, wide, 1024, mask, 1024) == 0);
-		}
+		assert(shape.width <= 1024 && shape.height <= 512 && eqml_text_mask(&scene, values,
+		    text, mask, 1024) == 0);
 		for (y = 0; y < region.height; y++) {
 			for (x = 0; x < region.width; x++) {
 				const struct eqml_draw *d = &draws[1];
@@ -766,11 +780,11 @@ test_text_masks(void)
 
 				if (count == 2 && px >= d->x && py >= d->y &&
 				    px < d->x + d->width &&
-				    py < d->y + d->height &&
-				    mask[(d->source_y + py - d->y) * 1024 +
-				    d->source_x + px - d->x] != 0)
+				    py < d->y + d->height)
 					want = blend_reference(want, d->color,
-					    255U - d->opacity);
+					    255U - (mask[(d->source_y + py -
+					    d->y) * 1024 + d->source_x + px -
+					    d->x] * d->opacity + 127U) / 255U);
 				assert(capture.pixels[py * WIDTH + x] == want);
 			}
 		}

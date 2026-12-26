@@ -14,7 +14,7 @@ static const struct eqml_message messages[] = {
 	{ "Other", "Off", NULL }, { "Main", "Start", NULL }
 };
 static const char *const russian[] = { "Нет", "Погашена", NULL, "Старт" };
-static const char *const wrong[] = { "a\nb", "a\nb", "a\nb", "a\nb" };
+static const char *const wrong[] = { "a\tb", "a\tb", "a\tb", "a\tb" };
 static const struct eqml_language languages[] = { { "ru", russian },
 	{ "xx", wrong } };
 static const struct eqml_translations translations = {
@@ -87,9 +87,11 @@ main(void)
 	assert(eqml_next_letter("я", &code) == 2 && code == 0x44f);
 	assert(eqml_next_letter("€", &code) == 3 && code == 0x20ac);
 	assert(eqml_next_letter("\xc0\x80", &code) == 0);
+	assert(eqml_next_letter("\xc0\x8a", &code) == 0);
 	assert(eqml_next_letter("\xd1", &code) == 0);
 	assert(eqml_next_letter("\xed\xa0\x80", &code) == 0);
-	assert(eqml_next_letter("\n", &code) == 0);
+	assert(eqml_next_letter("\n", &code) == 1 && code == 10);
+	assert(eqml_next_letter("\t", &code) == 0);
 	assert(eqml_string_copy(text, "Привет") == 0);
 	assert(eqml_string_copy(text, "\xff") == -1 && errno == EILSEQ);
 	memset(text, 'a', sizeof(text));
@@ -115,7 +117,7 @@ main(void)
 	assert(eqml_ui_retranslate(ui) == 0);
 	assert(strcmp(eqml_ui_string(ui, 0), "Off") == 0);
 	assert(strcmp(eqml_ui_frame(ui)->items[1].data.text.prefix, "Start") == 0);
-	/* A label cannot have a line break, so the source stays. */
+	/* A label cannot have a tab, so the source stays. */
 	assert(eqml_set_language(&translations, "xx") == 0);
 	assert(eqml_ui_retranslate(ui) == 0);
 	assert(strcmp(eqml_ui_string(ui, 0), "Off") == 0);

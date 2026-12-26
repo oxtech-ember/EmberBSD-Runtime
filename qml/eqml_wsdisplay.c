@@ -435,7 +435,6 @@ can_draw(const struct eqml_surface *s, const struct prepared *p,
 		return s->solid != SIZE_MAX;
 	return s->texts != SIZE_MAX &&
 	    eqml_text_shape(p->scene, p->values, draw->text, &shape) == 0 &&
-	    shape.width <= p->line_pixels &&
 	    shape.width * shape.height <= s->text_size;
 }
 
@@ -467,7 +466,7 @@ find_text(struct eqml_wsdisplay *display, const struct prepared *p,
 		s->text_used = 0;
 	}
 	*offset = s->offset + s->texts + s->text_used;
-	if (eqml_text_mask(p->scene, p->values, text, p->line, p->line_pixels,
+	if (eqml_text_mask(p->scene, p->values, text,
 	    s->map + s->texts + s->text_used, shape.width) == -1)
 		return -1;
 	s->drawn[s->drawn_count++] = (struct drawn_text){ .key = shape.key,
